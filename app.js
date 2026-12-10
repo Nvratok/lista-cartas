@@ -1,0 +1,403 @@
+{
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const CFG = window.LISTA_CONFIG || {};
+const SF = 'https://api.scryfall.com';
+const TOKEN_KEY = 'lista-cartas-token';
+const st = { cards: [], users: {}, me: null, token: null, tab: 'procurando', mine: false, q: '', group: 'pessoa', mode: 'loading', flip: {}, modal: null, after: null };
+
+/* ---------- banco (Supabase) ---------- */
+let sb = null;
+try { if (CFG.url && CFG.key && window.supabase) sb = window.supabase.createClient(CFG.url, CFG.key, { auth: { persistSession: false, autoRefreshToken: false } }); } catch {}
+
+const ERR = {
+  sessao_invalida: 'Sua sessão expirou. Entre de novo.', usuario_existe: 'Esse usuário já existe. Escolha outro ou entre.',
+  usuario_formato: 'Usuário: 3 a 20 caracteres, só letras minúsculas, números, ponto ou _.', senha_curta: 'A senha precisa ter de 6 a 72 caracteres.',
+  login_invalido: 'Usuário ou senha incorretos.', bloqueado: 'Muitas tentativas erradas. Espere 10 minutos e tente de novo.',
+  sem_permissao: 'Só quem cadastrou a carta pode fazer isso.', so_organizador: 'Só o organizador pode fazer isso.',
+  limite_cartas: 'Você chegou ao limite de 300 cartas.', ja_resolvida: 'Essa carta já foi resolvida.',
+  senha_atual_errada: 'A senha atual não confere.', usuario_nao_existe: 'Não existe ninguém com esse usuário.',
+  apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', carta_nao_existe: 'Essa carta não está mais na lista.'
+};
+const errMsg = (e, fb) => { const m = String(e?.message || e || ''); const k = Object.keys(ERR).find(k => m.includes(k)); return k ? ERR[k] : fb || 'Algo deu errado. Confira a internet e tente de novo.'; };
+async function rpc(fn, args) {
+  const { data, error } = await sb.rpc(fn, args);
+  if (error) { if (String(error.message).includes('sessao_invalida')) logoutLocal(); throw error; }
+  if (data && data.error) throw new Error(data.error);
+  return data;
+}
+const call = (fn, args, ok) => rpc(fn, { p_token: st.token, ...args }).then(r => { if (ok) toast(ok); load(); return r; }).catch(e => { toast(errMsg(e)); load(); throw e; });
+
+async function init() {
+  renderBar();
+  if (!sb) { st.mode = 'noconfig'; return renderAll(); }
+  try { st.token = localStorage.getItem(TOKEN_KEY); } catch {}
+  if (st.token) { try { st.me = await rpc('mtg_me', { p_token: st.token }); } catch {} if (!st.me) logoutLocal(true); }
+  renderAll();
+  await load();
+  sb.channel('cartas').on('postgres_changes', { event: '*', schema: 'public', table: 'mtg_cards' }, () => { clearTimeout(st.lt); st.lt = setTimeout(load, 250); }).subscribe();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+  setInterval(() => { if (!document.hidden) load(); }, 60000);
+}
+async function load() {
+  const [c, u] = await Promise.all([
+    sb.from('mtg_cards').select('*').order('created_at', { ascending: false }),
+    sb.from('mtg_users').select('id,username,nick,is_admin')]);
+  if (c.error || u.error) { if (st.mode !== 'ok') { st.mode = 'error'; renderAll(); } return; }
+  st.cards = c.data; st.users = Object.fromEntries(u.data.map(x => [x.id, x])); st.mode = 'ok';
+  if (st.me && st.users[st.me.id]) st.me = { ...st.me, ...st.users[st.me.id] };
+  renderTop(); renderMain();
+}
+function setSession(r) { st.token = r.token; st.me = r.user; try { localStorage.setItem(TOKEN_KEY, r.token); } catch {} }
+function logoutLocal(quiet) { st.token = null; st.me = null; st.mine = false; try { localStorage.removeItem(TOKEN_KEY); } catch {} if (!quiet) renderAll(); }
+
+/* ---------- utilidades ---------- */
+let tt;
+function toast(m) { const e = $('#toast'); e.textContent = m; e.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => e.classList.remove('on'), 3000); }
+async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copiado'); } catch { toast('Não deu para copiar. Selecione o texto e copie.'); } }
+const safeImg = u => typeof u === 'string' && u.startsWith('https://cards.scryfall.io/') ? u : '';
+const safeUri = u => typeof u === 'string' && u.startsWith('https://scryfall.com/') ? u : '';
+const size = (u, s) => u.replace(/\/(small|normal|large)\//, `/${s}/`);
+const nick = id => st.users[id]?.nick || 'Alguém';
+const title = c => c.printed_name && c.printed_name !== c.name ? `${c.printed_name} (${c.name})` : c.name;
+const finTxt = f => f === 'foil' ? 'foil' : f === 'etched' ? 'etched' : '';
+const need = fn => st.me ? fn() : authModal('in', fn);
+function modal(html, cls = '') {
+  close();
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="panel ${cls}" role="dialog" aria-modal="true">${html}</div>`;
+  m.addEventListener('mousedown', e => { if (e.target === m) close(); });
+  document.body.append(m); st.modal = m;
+  setTimeout(() => m.querySelector('[autofocus]')?.focus(), 30);
+  return m;
+}
+function close() { st.modal?.remove(); st.modal = null; }
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && st.modal) close(); });
+function confirmBox(msg, label, fn) {
+  modal(`<h2>Tem certeza?</h2><p>${esc(msg)}</p><div class="foot"><button class="btn" data-a="close">Cancelar</button><button class="btn pri" data-a="yes" autofocus>${esc(label)}</button></div>`);
+  st.modal.querySelector('[data-a=yes]').onclick = () => { close(); fn(); };
+}
+
+/* ---------- telas ---------- */
+function renderAll() { renderTop(); renderBar(); renderMain(); }
+function renderTop() {
+  const n = s => st.cards.filter(c => c.status === s).length;
+  const who = st.me
+    ? `<span class="me">Olá, <b>${esc(st.me.nick)}</b>${st.me.is_admin ? ' · organizador' : ''}</span><button class="btn sm ghost" data-a="account">Conta</button><button class="btn sm ghost" data-a="logout">Sair</button>`
+    : `<button class="btn ghost" data-a="login">Entrar ou cadastrar</button>`;
+  $('#top').innerHTML = `<div class="in"><div class="head"><div><h1>${esc(CFG.evento || 'Caça às cartas')}</h1><p class="sub">${esc(CFG.subtitulo || '')}</p></div>
+    <div class="who">${who}<button class="btn pri" data-a="add">+ Adicionar carta</button></div></div>
+    <div class="score">${[['procurando', 'procurando'], ['achada', 'achadas'], ['ok', 'resolvidas']].map(([k, l]) => `<button class="${k}" data-tab="${k}"><b>${st.mode === 'ok' ? n(k) : '–'}</b><span>${l}</span></button>`).join('')}</div></div>`;
+}
+function renderBar() {
+  const tabs = [['procurando', 'Procurando'], ['achada', 'Achadas'], ['ok', 'Resolvidas'], ['todas', 'Todas']];
+  $('#bar').innerHTML = `<div class="in"><div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" aria-selected="${st.tab === k}" class="${st.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>
+    <input class="q" id="q" type="search" placeholder="Buscar carta, coleção ou pessoa" aria-label="Buscar" value="${esc(st.q)}">
+    <select id="group" aria-label="Organizar a lista">${[['pessoa', 'Por pessoa'], ['nome', 'Por nome da carta'], ['recentes', 'Mais recentes']].map(([k, l]) => `<option value="${k}" ${st.group === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    ${st.me ? `<label class="chk"><input type="checkbox" id="mine" ${st.mine ? 'checked' : ''}> Só as minhas</label>` : ''}
+    <span class="spacer"></span><button class="btn sm" data-a="share">Texto para o WhatsApp</button></div>`;
+}
+function visible() {
+  const q = norm(st.q);
+  return st.cards.filter(c => (st.tab === 'todas' || c.status === st.tab)
+    && (!st.mine || (st.me && c.user_id === st.me.id))
+    && (!q || norm([c.name, c.printed_name, c.set_name, c.set_code, c.number, nick(c.user_id), st.users[c.user_id]?.username, c.note].join(' ')).includes(q)));
+}
+const byName = (a, b) => a.name.localeCompare(b.name);
+function renderMain() {
+  const main = h => { $('#main').innerHTML = `<div class="wrap">${h}</div>`; };
+  if (st.mode === 'noconfig') return main(`<div class="empty"><h2>Falta configurar</h2><p>Preencha o config.js com o endereço e a chave do Supabase.</p></div>`);
+  if (st.mode === 'loading') return main(`<p class="empty">Carregando a lista…</p>`);
+  if (st.mode === 'error') return main(`<div class="empty"><h2>Não deu para carregar a lista</h2><p>Confira a internet. Se for a primeira vez, rode o supabase.sql no projeto.</p><button class="btn" data-a="reload">Tentar de novo</button></div>`);
+  if (!st.cards.length) return main(`<div class="empty"><h2>O fichário está vazio</h2><p>Cadastre a primeira carta que você procura. Você escolhe a coleção e a arte exatas.</p><button class="btn pri" data-a="add">+ Adicionar carta</button></div>`);
+  const list = visible();
+  if (!list.length) return main(`<div class="empty"><h2>Nada por aqui</h2><p>Nenhuma carta neste filtro${st.q ? ' com essa busca' : ''}.</p></div>`);
+  if (st.group === 'pessoa') {
+    const g = {};
+    for (const c of list) (g[c.user_id] ||= []).push(c);
+    const ids = Object.keys(g).sort((a, b) => (st.me && a === st.me.id ? -1 : st.me && b === st.me.id ? 1 : nick(a).localeCompare(nick(b))));
+    return main(ids.map(id => `<section class="group"><h2>${st.me && id === st.me.id ? 'Minhas cartas' : esc(nick(id))} <small>${g[id].length} ${g[id].length === 1 ? 'carta' : 'cartas'}${st.users[id] ? ' · @' + esc(st.users[id].username) : ''}</small></h2>
+      <div class="sheet">${g[id].sort(byName).map(slot).join('')}</div></section>`).join(''));
+  }
+  const sorted = st.group === 'nome' ? [...list].sort(byName) : list;
+  main(`<div class="sheet">${sorted.map(slot).join('')}</div>`);
+}
+function slot(c) {
+  const mineC = !!st.me && c.user_id === st.me.id, adm = !!st.me?.is_admin, finder = !!st.me && c.found_by === st.me.id;
+  const back = st.flip[c.id] && safeImg(c.img_back);
+  const src = back || safeImg(c.img);
+  const fin = finTxt(c.finish);
+  let acts = '';
+  if (c.status === 'procurando') {
+    if (!mineC) acts += `<button class="btn sm gold" data-a="found">Achei!</button>`;
+    else acts += `<button class="btn sm" data-a="ok">Consegui</button>`;
+  } else if (c.status === 'achada') {
+    if (mineC || adm) acts += `<button class="btn sm pri" data-a="ok">Consegui</button>`;
+    if (mineC || adm || finder) acts += `<button class="btn sm" data-a="undo">${finder && !mineC ? 'Desfazer' : 'Não era essa'}</button>`;
+  } else if (mineC || adm) acts += `<button class="btn sm" data-a="undo">Reabrir</button>`;
+  if (mineC || adm) acts += `<button class="btn sm ghost" data-a="edit">Editar</button>`;
+  return `<article class="slot ${c.status}" data-id="${esc(c.id)}">
+    <div class="pocket"><button class="art" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(src)}" alt="${esc(title(c))}, ${esc(c.set_name || c.set_code)}" loading="lazy">` : `<span class="alt">${esc(title(c))}</span>`}${fin ? '<span class="foil"></span>' : ''}${c.status === 'ok' ? '<span class="stamp">Resolvida</span>' : ''}</button>
+      ${c.qty > 1 ? `<span class="qty">${c.qty}×</span>` : ''}${safeImg(c.img_back) ? `<button class="flip" data-a="flip" aria-label="Virar a carta" title="Virar">⟲</button>` : ''}</div>
+    <div class="tag"><h3>${esc(title(c))}${fin ? `<span class="pill f">${fin}</span>` : ''}</h3>
+      <div class="set"><b>${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}</b> · ${esc(c.set_name || '')}${c.lang && c.lang !== 'en' ? ' · ' + esc(c.lang.toUpperCase()) : ''}</div>
+      ${st.group !== 'pessoa' ? `<div class="for">Para <b>${esc(nick(c.user_id))}</b></div>` : ''}
+      ${c.note ? `<div class="obs">${esc(c.note)}</div>` : ''}
+      ${c.found_by && c.status !== 'procurando' ? `<div class="found"><b>Achada por ${esc(nick(c.found_by))}</b>${c.found_note ? ': ' + esc(c.found_note) : ''}</div>` : ''}
+      ${acts ? `<div class="acts">${acts}</div>` : ''}</div></article>`;
+}
+
+/* ---------- ações ---------- */
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-tab],[data-a]'); if (!t) return;
+  if (t.dataset.tab) { st.tab = t.dataset.tab; renderBar(); renderMain(); return; }
+  const id = t.closest('[data-id]')?.dataset.id, c = st.cards.find(x => x.id === id);
+  const a = t.dataset.a;
+  if (a.startsWith('ad-')) return;
+  switch (a) {
+    case 'close': return close();
+    case 'reload': return load();
+    case 'login': return authModal('in');
+    case 'authSwap': return authModal(t.dataset.mode, st.after);
+    case 'logout': { const tk = st.token; logoutLocal(); if (tk) rpc('mtg_logout', { p_token: tk }).catch(() => {}); return toast('Você saiu'); }
+    case 'account': return accountModal();
+    case 'add': return need(addModal);
+    case 'share': return shareModal();
+    case 'zoom': return c && zoomModal(c);
+    case 'flip': st.flip[id] = !st.flip[id]; if (st.modal?.dataset.zoom === id) zoomModal(c); return renderMain();
+    case 'found': return c && need(() => foundModal(c));
+    case 'ok': return c && call('mtg_set_status', { p_id: c.id, p_status: 'ok' }, 'Marcada como resolvida').catch(() => {});
+    case 'undo': return c && call('mtg_set_status', { p_id: c.id, p_status: 'procurando' }, 'Voltou para "procurando"').catch(() => {});
+    case 'edit': return c && editModal(c);
+  }
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'q') { st.q = e.target.value; renderMain(); }
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'group') { st.group = e.target.value; renderMain(); }
+  if (e.target.id === 'mine') { st.mine = e.target.checked; renderMain(); }
+});
+
+function authModal(mode, then) {
+  st.after = then || null;
+  const up = mode === 'up';
+  const m = modal(`<form id="auth" data-mode="${mode}"><h2>${up ? 'Criar cadastro' : 'Entrar'}</h2>
+    <p class="mute">${up ? 'Sem e-mail: só um usuário e uma senha. Se esquecer a senha, o organizador troca para você.' : 'Entre para adicionar cartas e avisar quando achar a de alguém.'}</p>
+    <div class="switch tabs"><button type="button" class="${up ? '' : 'on'}" data-a="authSwap" data-mode="in">Já tenho cadastro</button><button type="button" class="${up ? 'on' : ''}" data-a="authSwap" data-mode="up">Sou novo aqui</button></div>
+    <label for="au">Usuário</label><input id="au" name="u" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="20" placeholder="ex.: luis.mtg" autofocus>
+    ${up ? `<label for="an">Como o grupo te conhece</label><input id="an" name="n" maxlength="40" placeholder="Nome ou apelido" required>` : ''}
+    <label for="ap">Senha</label><input id="ap" name="p" type="password" autocomplete="${up ? 'new-password' : 'current-password'}" required minlength="${up ? 6 : 1}" maxlength="72">
+    <label class="chk"><input type="checkbox" id="showp"> Mostrar senha</label>
+    <p class="note err" hidden></p>
+    <div class="foot"><button type="button" class="btn" data-a="close">Cancelar</button><button class="btn pri">${up ? 'Cadastrar' : 'Entrar'}</button></div></form>`);
+  m.querySelector('#showp').onchange = e => { m.querySelector('#ap').type = e.target.checked ? 'text' : 'password'; };
+  if (up) m.querySelector('#au').oninput = e => { const v = e.target.value.toLowerCase().replace(/[^a-z0-9_.]/g, ''); if (v !== e.target.value) e.target.value = v; };
+  m.querySelector('form').onsubmit = async e => {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector('.pri'), err = f.querySelector('.err');
+    const u = f.u.value.trim().toLowerCase(), p = f.p.value, n = up ? f.n.value.trim() : '';
+    btn.disabled = true; err.hidden = true;
+    try {
+      const r = up ? await rpc('mtg_signup', { p_user: u, p_nick: n, p_pass: p }) : await rpc('mtg_login', { p_user: u, p_pass: p });
+      setSession(r); close(); toast(up ? `Cadastro feito. Bem-vindo, ${r.user.nick}!` : `Olá, ${r.user.nick}!`);
+      renderAll(); load();
+      const next = st.after; st.after = null; if (next) next();
+    } catch (x) { err.textContent = errMsg(x); err.hidden = false; btn.disabled = false; }
+  };
+}
+
+function accountModal() {
+  const adm = st.me?.is_admin;
+  const m = modal(`<h2>Sua conta</h2><p class="mute">Usuário <b>@${esc(st.me.username)}</b></p>
+    <form id="fNick"><label for="nn">Como o grupo te conhece</label><div class="row"><input id="nn" maxlength="40" value="${esc(st.me.nick)}" style="flex:1 1 200px"><button class="btn">Salvar</button></div></form>
+    <form id="fPass"><label for="po">Trocar senha</label><input id="po" type="password" placeholder="Senha atual" autocomplete="current-password" required>
+      <div class="row" style="margin-top:8px"><input id="pn" type="password" placeholder="Senha nova (6+)" autocomplete="new-password" minlength="6" required style="flex:1 1 200px"><button class="btn">Trocar</button></div></form>
+    ${adm ? `<h3 style="font-size:20px;margin-top:22px">Organizador</h3>
+    <form id="fReset"><label for="ru">Trocar a senha de alguém que esqueceu</label><div class="row"><input id="ru" placeholder="usuário" autocapitalize="none" required style="flex:1 1 140px"><input id="rp" placeholder="senha nova" minlength="6" required style="flex:1 1 140px"><button class="btn">Trocar</button></div></form>
+    <label>Limpeza</label><button class="btn danger" data-a="ad-clear" type="button">Apagar todas as cartas resolvidas</button>` : ''}
+    <div class="foot"><button class="btn" data-a="close" autofocus>Fechar</button></div>`);
+  m.querySelector('#fNick').onsubmit = e => { e.preventDefault(); call('mtg_set_nick', { p_nick: m.querySelector('#nn').value }, 'Apelido salvo').then(() => { st.me.nick = m.querySelector('#nn').value.trim(); renderTop(); }).catch(() => {}); };
+  m.querySelector('#fPass').onsubmit = e => { e.preventDefault(); call('mtg_change_password', { p_old: m.querySelector('#po').value, p_new: m.querySelector('#pn').value }, 'Senha trocada').then(() => e.target.reset()).catch(() => {}); };
+  if (adm) {
+    m.querySelector('#fReset').onsubmit = e => { e.preventDefault(); call('mtg_admin_reset', { p_user: m.querySelector('#ru').value, p_new: m.querySelector('#rp').value }, 'Senha trocada. Avise a pessoa.').then(() => e.target.reset()).catch(() => {}); };
+    m.querySelector('[data-a=ad-clear]').onclick = () => { const n = st.cards.filter(c => c.status === 'ok').length; confirmBox(`Isso apaga ${n} ${n === 1 ? 'carta resolvida' : 'cartas resolvidas'} da lista, de todo mundo.`, 'Apagar', () => call('mtg_clear_done', {}, 'Resolvidas apagadas').catch(() => {})); };
+  }
+}
+
+function foundModal(c) {
+  const m = modal(`<form><h2>Achei!</h2><p>Avise <b>${esc(nick(c.user_id))}</b> que você encontrou <b>${esc(title(c))}</b> (${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}${finTxt(c.finish) ? ', ' + finTxt(c.finish) : ''}).</p>
+    <label for="fn">Onde está e quanto custa? (opcional)</label><input id="fn" maxlength="200" placeholder="Ex.: estande da entrada, mesa 12, R$ 25" autofocus>
+    <div class="foot"><button type="button" class="btn" data-a="close">Cancelar</button><button class="btn gold">Avisar</button></div></form>`);
+  m.querySelector('form').onsubmit = e => { e.preventDefault(); const note = m.querySelector('#fn').value; close(); call('mtg_set_status', { p_id: c.id, p_status: 'achada', p_note: note }, `Avisado! ${nick(c.user_id)} vai ver na lista.`).catch(() => {}); };
+}
+
+function editModal(c) {
+  let fin = c.finish;
+  const m = modal(`<form><h2>Editar</h2><div class="chosen"><img src="${esc(safeImg(c.img))}" alt=""><div>
+    <p style="margin:0"><b>${esc(title(c))}</b><br><span class="mute">${esc(String(c.set_code).toUpperCase())} #${esc(c.number)} · ${esc(c.set_name || '')}</span></p>
+    <label>Acabamento</label><div class="seg">${['nonfoil', 'foil', 'etched'].map(f => `<button type="button" data-f="${f}" class="${fin === f ? 'on' : ''}">${f === 'nonfoil' ? 'Normal' : finTxt(f)}</button>`).join('')}</div>
+    <label for="eq">Quantidade</label><input id="eq" type="number" min="1" max="99" value="${c.qty}" inputmode="numeric">
+    <label for="eo">Observação</label><input id="eo" maxlength="200" value="${esc(c.note || '')}" placeholder="Idioma, estado, preço máximo…"></div></div>
+    <div class="foot"><button type="button" class="btn danger" data-a="ad-del" style="margin-right:auto">Excluir</button><button type="button" class="btn" data-a="close">Cancelar</button><button class="btn pri">Salvar</button></div></form>`);
+  m.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { fin = b.dataset.f; m.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('on', x === b)); });
+  m.querySelector('[data-a=ad-del]').onclick = () => confirmBox(`Tirar ${title(c)} da lista?`, 'Excluir', () => call('mtg_delete_card', { p_id: c.id }, 'Carta excluída').catch(() => {}));
+  m.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    const qty = Math.max(1, Math.min(99, parseInt(m.querySelector('#eq').value, 10) || 1));
+    close(); call('mtg_edit_card', { p_id: c.id, p: { qty, finish: fin, note: m.querySelector('#eo').value } }, 'Salvo').catch(() => {});
+  };
+}
+
+function zoomModal(c) {
+  const back = st.flip[c.id] && safeImg(c.img_back), src = back || safeImg(c.img), uri = safeUri(c.uri);
+  const m = modal(`<div class="zoom">${src ? `<img src="${esc(size(src, 'large'))}" alt="${esc(title(c))}">` : ''}
+    <p style="margin:0;text-align:center"><b>${esc(title(c))}</b><br><span class="mute">${esc(c.set_name || '')} · ${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}${finTxt(c.finish) ? ' · ' + finTxt(c.finish) : ''} · para ${esc(nick(c.user_id))}</span></p>
+    <div class="row" style="justify-content:center">${safeImg(c.img_back) ? `<button class="btn" data-id="${esc(c.id)}" data-a="flip">Virar</button>` : ''}${uri ? `<a class="btn" href="${esc(uri)}" target="_blank" rel="noopener">Ver no Scryfall</a>` : ''}<button class="btn pri" data-a="close" autofocus>Fechar</button></div></div>`, 'wide');
+  m.dataset.zoom = c.id;
+}
+
+function shareModal() {
+  let only = st.mine && st.me;
+  const m = modal(`<h2>Texto para o WhatsApp</h2><p class="mute">As cartas que ainda estão sendo procuradas, por pessoa, com o link da lista.</p>
+    ${st.me ? `<div class="seg"><button type="button" data-s="all">De todo mundo</button><button type="button" data-s="me">Só as minhas</button></div>` : ''}
+    <textarea class="out" id="out" readonly aria-label="Texto"></textarea>
+    <div class="foot"><button class="btn" data-a="close">Fechar</button><a class="btn" id="wa" target="_blank" rel="noopener">Abrir no WhatsApp</a><button class="btn pri" id="cp" autofocus>Copiar texto</button></div>`, 'wide');
+  const draw = () => {
+    m.querySelectorAll('[data-s]').forEach(b => b.classList.toggle('on', (b.dataset.s === 'me') === !!only));
+    const cards = st.cards.filter(c => c.status === 'procurando' && (!only || c.user_id === st.me.id));
+    const g = {}; for (const c of cards) (g[c.user_id] ||= []).push(c);
+    const url = location.href.split('#')[0];
+    let t = `*${CFG.evento || 'Caça às cartas'}*: cartas que ainda procuramos\n${url}\n`;
+    for (const id of Object.keys(g).sort((a, b) => nick(a).localeCompare(nick(b)))) {
+      t += `\n*${nick(id)}*\n`;
+      for (const c of g[id].sort(byName)) t += `• ${c.qty}x ${title(c)} (${String(c.set_code).toUpperCase()} #${c.number})${finTxt(c.finish) ? ' ' + finTxt(c.finish) : ''}${c.note ? ' · ' + c.note : ''}\n`;
+    }
+    if (!cards.length) t += '\nNenhuma carta pendente.';
+    m.querySelector('#out').value = t;
+    m.querySelector('#wa').href = 'https://wa.me/?text=' + encodeURIComponent(t.slice(0, 6000));
+  };
+  m.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { only = b.dataset.s === 'me'; draw(); });
+  m.querySelector('#cp').onclick = () => copy(m.querySelector('#out').value);
+  draw();
+}
+
+/* ---------- adicionar carta: nome → impressão → detalhes ---------- */
+async function sf(path) {
+  const r = await fetch(path.startsWith('http') ? path : SF + path, { headers: { Accept: 'application/json' } });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('scryfall ' + r.status);
+  return r.json();
+}
+const pinfo = c => {
+  const f0 = c.card_faces?.[0], f1 = c.card_faces?.[1], iu = c.image_uris || f0?.image_uris || {};
+  const fx = c.frame_effects || [], v = [];
+  if (c.border_color === 'borderless') v.push('sem borda');
+  if (fx.includes('showcase')) v.push('showcase');
+  if (fx.includes('extendedart')) v.push('arte estendida');
+  if (c.full_art) v.push('arte cheia');
+  if (c.promo) v.push('promo');
+  if (c.lang && c.lang !== 'en') v.push(c.lang.toUpperCase());
+  return { scryfall_id: c.id, name: c.name, printed_name: c.printed_name || f0?.printed_name || '', set_code: c.set, set_name: c.set_name, number: c.collector_number,
+    lang: c.lang || 'en', rarity: c.rarity || '', img: iu.normal || '', img_back: (!c.image_uris && f1?.image_uris?.normal) || '', uri: (c.scryfall_uri || '').split('?')[0],
+    finishes: c.finishes?.length ? c.finishes : ['nonfoil'], year: (c.released_at || '').slice(0, 4), variant: v.join(' · ') };
+};
+
+function addModal() {
+  const ad = { name: null, prints: [], multi: false, pick: null, finish: 'nonfoil', seq: 0 };
+  const m = modal(`<h2>Adicionar carta</h2>
+    <form id="acf" autocomplete="off"><label for="acq">Nome da carta, em inglês</label><input id="acq" type="search" placeholder="Ex.: Lightning Bolt" autofocus spellcheck="false" autocapitalize="none">
+    <p class="mute" style="margin:6px 0 0">Também dá para colar o link da carta no Scryfall, ou digitar coleção e número (ex.: <b>m10 146</b>).</p></form>
+    <ul class="ac" id="acl" hidden></ul><div id="acp"></div><div id="acc"></div>
+    <div class="foot"><button class="btn" data-a="close">Fechar</button></div>`, 'wide');
+  const q = m.querySelector('#acq'), list = m.querySelector('#acl'), pr = m.querySelector('#acp'), ch = m.querySelector('#acc');
+  let deb;
+  const showList = names => {
+    list.hidden = !names.length;
+    list.innerHTML = names.map(n => `<li><button type="button" data-n="${esc(n)}">${esc(n)}</button></li>`).join('');
+    list.querySelectorAll('button').forEach(b => b.onclick = () => choose(b.dataset.n));
+  };
+  q.oninput = () => {
+    clearTimeout(deb); const v = q.value.trim(), my = ++ad.seq;
+    if (v.length < 2) return showList([]);
+    deb = setTimeout(async () => {
+      try { const r = await sf('/cards/autocomplete?q=' + encodeURIComponent(v)); if (my === ad.seq) showList((r?.data || []).slice(0, 12)); } catch {}
+    }, 220);
+  };
+  m.querySelector('#acf').onsubmit = async e => {
+    e.preventDefault(); const v = q.value.trim(); if (!v) return;
+    ad.seq++;
+    const link = v.match(/scryfall\.com\/card\/([a-z0-9]+)\/([^/?#\s]+)(?:\/([a-z]{2,3})(?=[/?#]|$))?/i);
+    const sn = v.match(/^([a-z0-9]{2,6})\s*[\s/#]\s*(\d+[a-z★†]*)$/i);
+    try {
+      if (link || sn) {
+        const [set, num, lang] = link ? [link[1], decodeURIComponent(link[2]), link[3]] : [sn[1], sn[2]];
+        const c = await sf(`/cards/${encodeURIComponent(set.toLowerCase())}/${encodeURIComponent(num)}${lang ? '/' + lang : ''}`);
+        if (c) { if (lang && lang !== 'en') ad.multi = true; await choose(c.name, pinfo(c)); return; }
+        if (link) return toast('Não achei esse link no Scryfall.');
+      }
+      const c = await sf('/cards/named?fuzzy=' + encodeURIComponent(v));
+      if (c) return choose(c.name);
+      toast('Não achei essa carta. Confira o nome em inglês.');
+    } catch { toast('O Scryfall não respondeu. Tente de novo.'); }
+  };
+  async function choose(name, preset) {
+    ad.name = name; ad.pick = null; showList([]); q.value = name; ch.innerHTML = '';
+    await loadPrints();
+    if (preset) pick(preset);
+  }
+  async function loadPrints() {
+    const my = ++ad.seq, front = ad.name.split(' // ')[0];
+    pr.innerHTML = `<p class="mute">Buscando as impressões de ${esc(ad.name)}…</p>`;
+    let url = SF + '/cards/search?' + new URLSearchParams({ q: `!"${front}"`, unique: 'prints', order: 'released', dir: 'desc', include_extras: 'true', include_variations: 'true', include_multilingual: ad.multi ? 'true' : 'false' });
+    const out = [];
+    try { for (let i = 0; i < 5 && url; i++) { const j = await sf(url); if (!j) break; out.push(...j.data); url = j.has_more ? j.next_page : null; if (url) await sleep(110); } }
+    catch { if (my === ad.seq) pr.innerHTML = `<p class="note">O Scryfall não respondeu. Tente de novo.</p>`; return; }
+    if (my !== ad.seq) return;
+    ad.prints = out.map(pinfo).filter(p => p.img);
+    drawPrints('');
+  }
+  function drawPrints(filter) {
+    const f = norm(filter);
+    const ps = ad.prints.filter(p => !f || norm(`${p.set_name} ${p.set_code} ${p.number} ${p.year} ${p.variant}`).includes(f));
+    const keepFocus = document.activeElement?.id === 'pf';
+    pr.innerHTML = `<h3 style="font-size:20px;margin-top:18px">Qual impressão? <span class="mute" style="font:500 14px Inter,sans-serif">${ad.prints.length} ${ad.prints.length === 1 ? 'opção' : 'opções'}</span></h3>
+      <div class="row" style="margin-top:8px"><input id="pf" type="search" placeholder="Filtrar por coleção, ano ou número" value="${esc(filter)}" style="flex:1 1 220px">
+      <label class="chk"><input type="checkbox" id="pm" ${ad.multi ? 'checked' : ''}> Outros idiomas</label></div>
+      <div class="prints">${ps.map((p, i) => `<button type="button" class="pick ${ad.pick?.scryfall_id === p.scryfall_id ? 'on' : ''}" data-i="${ad.prints.indexOf(p)}"><img src="${esc(size(safeImg(p.img), 'small'))}" alt="${esc(p.set_name)}" loading="lazy"><span><b>${esc(p.set_name)}</b>${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? '<br>' + esc(p.variant) : ''}</span></button>`).join('') || '<p class="mute">Nenhuma impressão com esse filtro.</p>'}</div>`;
+    const pf = pr.querySelector('#pf'); pf.oninput = () => drawPrints(pf.value);
+    if (keepFocus) { pf.focus(); pf.setSelectionRange(pf.value.length, pf.value.length); }
+    pr.querySelector('#pm').onchange = e => { ad.multi = e.target.checked; loadPrints(); };
+    pr.querySelectorAll('.pick').forEach(b => b.onclick = () => pick(ad.prints[+b.dataset.i]));
+  }
+  function pick(p) {
+    if (!p) return;
+    if (!ad.prints.some(x => x.scryfall_id === p.scryfall_id)) ad.prints.unshift(p);
+    ad.pick = p; ad.finish = p.finishes.includes('nonfoil') ? 'nonfoil' : p.finishes[0];
+    pr.querySelectorAll('.pick').forEach(b => b.classList.toggle('on', ad.prints[+b.dataset.i]?.scryfall_id === p.scryfall_id));
+    ch.innerHTML = `<form id="acs" style="margin-top:20px;border-top:1px solid var(--line);padding-top:18px"><div class="chosen"><img src="${esc(safeImg(p.img))}" alt="${esc(p.name)}"><div>
+      <p style="margin:0"><b>${esc(p.printed_name || p.name)}</b><br><span class="mute">${esc(p.set_name)} · ${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? ' · ' + esc(p.variant) : ''}</span></p>
+      <label>Acabamento</label><div class="seg">${p.finishes.map(f => `<button type="button" data-f="${esc(f)}" class="${ad.finish === f ? 'on' : ''}">${f === 'nonfoil' ? 'Normal' : esc(finTxt(f) || f)}</button>`).join('')}</div>
+      <label for="aq">Quantidade</label><input id="aq" type="number" min="1" max="99" value="1" inputmode="numeric">
+      <label for="ao">Observação (opcional)</label><input id="ao" maxlength="200" placeholder="Idioma, estado, preço máximo…">
+      <div class="row" style="margin-top:16px"><button class="btn pri">Adicionar à minha lista</button></div></div></div></form>`;
+    ch.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { ad.finish = b.dataset.f; ch.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('on', x === b)); });
+    ch.querySelector('#acs').onsubmit = async e => {
+      e.preventDefault(); const btn = e.target.querySelector('.pri'); btn.disabled = true;
+      const qty = Math.max(1, Math.min(99, parseInt(ch.querySelector('#aq').value, 10) || 1));
+      const { finishes, year, variant, ...card } = p;
+      try {
+        await rpc('mtg_add_card', { p_token: st.token, p: { ...card, finish: ad.finish, qty, note: ch.querySelector('#ao').value } });
+        toast(`${p.name} entrou na sua lista. Pode adicionar outra.`); load();
+        // só limpa se a pessoa ainda não começou a escolher outra carta enquanto salvava
+        if (ad.pick === p && m.isConnected) { ad.seq++; ad.name = null; ad.pick = null; ad.prints = []; pr.innerHTML = ''; ch.innerHTML = ''; q.value = ''; q.focus(); }
+      } catch (x) { toast(errMsg(x)); btn.disabled = false; }
+    };
+    ch.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
+  }
+}
+
+init();
+}
