@@ -8,8 +8,8 @@
 -- sem mexer nas tabelas nem nas contas de lá.
 
 create extension if not exists pgcrypto with schema extensions;
-create schema if not exists private;
-revoke all on schema private from public, anon, authenticated;
+create schema if not exists mtg_private;
+revoke all on schema mtg_private from public, anon, authenticated;
 
 -- Contas. A primeira conta criada vira organizadora.
 create table if not exists public.mtg_users (
@@ -73,45 +73,45 @@ drop policy if exists "ler cartas" on public.mtg_cards;
 create policy "ler cartas" on public.mtg_cards for select to anon, authenticated using (true);
 -- mtg_sessions fica sem regra de leitura: ninguém lê pela API.
 
-/* ---------- apoio (schema private, fora da API) ---------- */
+/* ---------- apoio (schema mtg_private, fora da API) ---------- */
 
-create or replace function private.mtg_hash(t text) returns text
+create or replace function mtg_private.mtg_hash(t text) returns text
 language sql immutable set search_path = public, extensions as $$
   select encode(extensions.digest(t, 'sha256'), 'hex')
 $$;
 
 -- Quem é o dono deste token? Erro se a sessão não vale.
-create or replace function private.mtg_uid(p_token text) returns uuid
+create or replace function mtg_private.mtg_uid(p_token text) returns uuid
 language plpgsql stable security definer set search_path = public, extensions as $$
 declare u uuid;
 begin
   select user_id into u from public.mtg_sessions
-   where token_hash = private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
+   where token_hash = mtg_private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
   if u is null then raise exception 'sessao_invalida'; end if;
   return u;
 end $$;
 
-create or replace function private.mtg_new_session(p_user uuid) returns text
+create or replace function mtg_private.mtg_new_session(p_user uuid) returns text
 language plpgsql security definer set search_path = public, extensions as $$
 declare t text := encode(extensions.gen_random_bytes(32), 'hex');
 begin
   delete from public.mtg_sessions where expires_at < now();
-  insert into public.mtg_sessions(token_hash, user_id) values (private.mtg_hash(t), p_user);
+  insert into public.mtg_sessions(token_hash, user_id) values (mtg_private.mtg_hash(t), p_user);
   return t;
 end $$;
 
-create or replace function private.mtg_user_json(p_user uuid) returns jsonb
+create or replace function mtg_private.mtg_user_json(p_user uuid) returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object('id', id, 'username', username, 'nick', nick, 'is_admin', is_admin)
   from public.mtg_users where id = p_user
 $$;
 
-create or replace function private.mtg_is_admin(p_user uuid) returns boolean
+create or replace function mtg_private.mtg_is_admin(p_user uuid) returns boolean
 language sql stable security definer set search_path = public as $$
   select coalesce((select is_admin from public.mtg_users where id = p_user), false)
 $$;
 
-revoke all on all functions in schema private from public, anon, authenticated;
+revoke all on all functions in schema mtg_private from public, anon, authenticated;
 
 /* ---------- funções chamadas pelo site ---------- */
 
@@ -128,7 +128,7 @@ begin
   values (u, left(n, 40), extensions.crypt(p_pass, extensions.gen_salt('bf', 10)),
           not exists (select 1 from public.mtg_users where is_admin))
   returning id into new_id;
-  return jsonb_build_object('token', private.mtg_new_session(new_id), 'user', private.mtg_user_json(new_id));
+  return jsonb_build_object('token', mtg_private.mtg_new_session(new_id), 'user', mtg_private.mtg_user_json(new_id));
 end $$;
 
 -- Login. Devolve {error} em vez de erro para não desfazer a contagem de tentativas.
@@ -153,12 +153,12 @@ begin
     return jsonb_build_object('error', 'login_invalido');
   end if;
   update public.mtg_users set failed = 0, locked_until = null where id = r.id;
-  return jsonb_build_object('token', private.mtg_new_session(r.id), 'user', private.mtg_user_json(r.id));
+  return jsonb_build_object('token', mtg_private.mtg_new_session(r.id), 'user', mtg_private.mtg_user_json(r.id));
 end $$;
 
 create or replace function public.mtg_logout(p_token text) returns void
 language sql security definer set search_path = public, extensions as $$
-  delete from public.mtg_sessions where token_hash = private.mtg_hash(coalesce(p_token, ''))
+  delete from public.mtg_sessions where token_hash = mtg_private.mtg_hash(coalesce(p_token, ''))
 $$;
 
 -- Quem sou eu? null se a sessão expirou.
@@ -167,9 +167,9 @@ language plpgsql stable security definer set search_path = public, extensions as
 declare u uuid;
 begin
   select user_id into u from public.mtg_sessions
-   where token_hash = private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
+   where token_hash = mtg_private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
   if u is null then return null; end if;
-  return private.mtg_user_json(u);
+  return mtg_private.mtg_user_json(u);
 end $$;
 
 create or replace function public.mtg_set_nick(p_token text, p_nick text) returns void
@@ -177,26 +177,26 @@ language plpgsql security definer set search_path = public, extensions as $$
 declare n text := trim(coalesce(p_nick, ''));
 begin
   if n = '' or char_length(n) > 40 then raise exception 'apelido_invalido'; end if;
-  update public.mtg_users set nick = n where id = private.mtg_uid(p_token);
+  update public.mtg_users set nick = n where id = mtg_private.mtg_uid(p_token);
 end $$;
 
 create or replace function public.mtg_change_password(p_token text, p_old text, p_new text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); h text;
+declare u uuid := mtg_private.mtg_uid(p_token); h text;
 begin
   select pass_hash into h from public.mtg_users where id = u;
   if extensions.crypt(coalesce(p_old, ''), h) <> h then raise exception 'senha_atual_errada'; end if;
   if char_length(coalesce(p_new, '')) < 6 or char_length(p_new) > 72 then raise exception 'senha_curta'; end if;
   update public.mtg_users set pass_hash = extensions.crypt(p_new, extensions.gen_salt('bf', 10)) where id = u;
-  delete from public.mtg_sessions where user_id = u and token_hash <> private.mtg_hash(p_token);
+  delete from public.mtg_sessions where user_id = u and token_hash <> mtg_private.mtg_hash(p_token);
 end $$;
 
 -- Organizador troca a senha de alguém que esqueceu.
 create or replace function public.mtg_admin_reset(p_token text, p_user text, p_new text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare me uuid := private.mtg_uid(p_token); target uuid;
+declare me uuid := mtg_private.mtg_uid(p_token); target uuid;
 begin
-  if not private.mtg_is_admin(me) then raise exception 'so_organizador'; end if;
+  if not mtg_private.mtg_is_admin(me) then raise exception 'so_organizador'; end if;
   if char_length(coalesce(p_new, '')) < 6 or char_length(p_new) > 72 then raise exception 'senha_curta'; end if;
   select id into target from public.mtg_users where username = lower(trim(coalesce(p_user, '')));
   if target is null then raise exception 'usuario_nao_existe'; end if;
@@ -207,7 +207,7 @@ end $$;
 -- Adicionar carta à minha lista (até 300 por pessoa).
 create or replace function public.mtg_add_card(p_token text, p jsonb) returns uuid
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); new_id uuid;
+declare u uuid := mtg_private.mtg_uid(p_token); new_id uuid;
 begin
   if (select count(*) from public.mtg_cards where user_id = u) >= 300 then raise exception 'limite_cartas'; end if;
   insert into public.mtg_cards(user_id, scryfall_id, name, printed_name, set_code, set_name, number, lang, rarity,
@@ -222,11 +222,11 @@ end $$;
 -- Dono (ou organizador) muda quantidade, acabamento e observação.
 create or replace function public.mtg_edit_card(p_token text, p_id uuid, p jsonb) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); owner uuid;
+declare u uuid := mtg_private.mtg_uid(p_token); owner uuid;
 begin
   select user_id into owner from public.mtg_cards where id = p_id;
   if owner is null then raise exception 'carta_nao_existe'; end if;
-  if owner <> u and not private.mtg_is_admin(u) then raise exception 'sem_permissao'; end if;
+  if owner <> u and not mtg_private.mtg_is_admin(u) then raise exception 'sem_permissao'; end if;
   update public.mtg_cards set
     qty = coalesce((p->>'qty')::int, qty),
     finish = coalesce(nullif(p->>'finish', ''), finish),
@@ -241,7 +241,7 @@ end $$;
 --   ok         dono ou organizador confirma que conseguiu a carta
 create or replace function public.mtg_set_status(p_token text, p_id uuid, p_status text, p_note text default null) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); c public.mtg_cards; adm boolean := private.mtg_is_admin(u);
+declare u uuid := mtg_private.mtg_uid(p_token); c public.mtg_cards; adm boolean := mtg_private.mtg_is_admin(u);
 begin
   select * into c from public.mtg_cards where id = p_id;
   if c.id is null then raise exception 'carta_nao_existe'; end if;
@@ -262,20 +262,20 @@ end $$;
 
 create or replace function public.mtg_delete_card(p_token text, p_id uuid) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); owner uuid;
+declare u uuid := mtg_private.mtg_uid(p_token); owner uuid;
 begin
   select user_id into owner from public.mtg_cards where id = p_id;
   if owner is null then return; end if;
-  if owner <> u and not private.mtg_is_admin(u) then raise exception 'sem_permissao'; end if;
+  if owner <> u and not mtg_private.mtg_is_admin(u) then raise exception 'sem_permissao'; end if;
   delete from public.mtg_cards where id = p_id;
 end $$;
 
 -- Organizador apaga todas as cartas já resolvidas.
 create or replace function public.mtg_clear_done(p_token text) returns int
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := private.mtg_uid(p_token); n int;
+declare u uuid := mtg_private.mtg_uid(p_token); n int;
 begin
-  if not private.mtg_is_admin(u) then raise exception 'so_organizador'; end if;
+  if not mtg_private.mtg_is_admin(u) then raise exception 'so_organizador'; end if;
   delete from public.mtg_cards where status = 'ok';
   get diagnostics n = row_count;
   return n;

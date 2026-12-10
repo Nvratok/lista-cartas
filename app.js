@@ -21,7 +21,7 @@ const ERR = {
   senha_atual_errada: 'A senha atual não confere.', usuario_nao_existe: 'Não existe ninguém com esse usuário.',
   apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', carta_nao_existe: 'Essa carta não está mais na lista.'
 };
-const errMsg = (e, fb) => { const m = String(e?.message || e || ''); const k = Object.keys(ERR).find(k => m.includes(k)); return k ? ERR[k] : fb || 'Algo deu errado. Confira a internet e tente de novo.'; };
+const errMsg = (e, fb) => { const m = String(e?.message || e || ''); if (/schema cache|PGRST20[25]/.test(m + (e?.code || ''))) return 'O banco ainda não foi preparado: rode o supabase.sql no SQL Editor do Supabase.'; const k = Object.keys(ERR).find(k => m.includes(k)); return k ? ERR[k] : fb || 'Algo deu errado. Confira a internet e tente de novo.'; };
 async function rpc(fn, args) {
   const { data, error } = await sb.rpc(fn, args);
   if (error) { if (String(error.message).includes('sessao_invalida')) logoutLocal(); throw error; }
