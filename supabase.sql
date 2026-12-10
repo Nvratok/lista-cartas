@@ -299,6 +299,34 @@ begin
   delete from public.mtg_cards where id = p_id;
 end $$;
 
+-- Edição em massa das próprias cartas: ok, procurando, edit (finish, any_print, note) ou delete.
+create or replace function public.mtg_bulk(p_token text, p_ids uuid[], p_action text, p jsonb default '{}'::jsonb) returns int
+language plpgsql security definer set search_path = public, extensions as $$
+declare u uuid := mtg_private.mtg_uid(p_token); n int;
+begin
+  if coalesce(array_length(p_ids, 1), 0) = 0 then return 0; end if;
+  if array_length(p_ids, 1) > 300 then raise exception 'lista_grande'; end if;
+  p := coalesce(p, '{}'::jsonb);
+  if p_action = 'ok' then
+    update public.mtg_cards set status = 'ok', updated_at = now() where id = any(p_ids) and user_id = u;
+  elsif p_action = 'procurando' then
+    update public.mtg_cards set status = 'procurando', found_by = null, found_note = null, updated_at = now() where id = any(p_ids) and user_id = u;
+  elsif p_action = 'edit' then
+    update public.mtg_cards set
+      finish = coalesce(nullif(p->>'finish', ''), finish),
+      any_print = coalesce((p->>'any_print')::boolean, any_print),
+      note = case when p ? 'note' then left(nullif(trim(coalesce(p->>'note', '')), ''), 200) else note end,
+      updated_at = now()
+    where id = any(p_ids) and user_id = u;
+  elsif p_action = 'delete' then
+    delete from public.mtg_cards where id = any(p_ids) and user_id = u;
+  else
+    raise exception 'acao_invalida';
+  end if;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
 -- Organizador apaga todas as cartas já resolvidas.
 create or replace function public.mtg_clear_done(p_token text) returns int
 language plpgsql security definer set search_path = public, extensions as $$
@@ -314,13 +342,13 @@ revoke execute on function
   public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
   public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
   public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
-  public.mtg_delete_card(text, uuid), public.mtg_clear_done(text)
+  public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text)
 from public;
 grant execute on function
   public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
   public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
   public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
-  public.mtg_delete_card(text, uuid), public.mtg_clear_done(text)
+  public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text)
 to anon, authenticated;
 
 -- Atualização ao vivo da lista

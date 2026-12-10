@@ -25,6 +25,8 @@ Site estático (GitHub Pages) com banco no Supabase, no mesmo esquema do organiz
 - **Colar lista**: aceita a lista do LigaMagic (`4 Contramágica`, `1 Nome [SIGLA]`, sideboard depois de uma linha em branco) e também Moxfield/Arena (`4 Nome (SET) 123 *F*`). Nomes em português ou inglês. Linhas com sigla procuram aquela edição; as sem sigla entram como qualquer impressão. Antes de importar dá para conferir, tirar linhas e alternar entre edição exata e qualquer edição. Até 200 linhas por vez.
 - **Qualquer impressão**: a carta aparece com uma imagem só para ilustrar e a etiqueta "Qualquer edição". Dá para mudar depois em *Editar*.
 - Carta repetida que ainda está sendo procurada soma na quantidade em vez de virar outra linha.
+- **Editar várias**: marque as suas cartas e aplique de uma vez: consegui, voltar a procurar, qualquer edição ou edição exata, normal ou foil, observação, excluir. Cada um só mexe nas próprias cartas.
+- **Visualização**: em cartas ou em lista; listas de cada pessoa abrem e fecham (o site lembra a escolha em cada aparelho).
 - **Achei!**: qualquer pessoa logada marca a carta de outra como achada, dizendo onde e por quanto. O dono confirma com *Consegui* ou volta com *Não era essa*.
 - **Texto para o WhatsApp**: monta a lista do que falta, por pessoa, com o link, para colar no grupo.
 - A lista é aberta para leitura (quem tem o link vê); só quem tem cadastro adiciona ou marca. Ninguém lê senhas: elas ficam com bcrypt, e todas as alterações passam por funções que conferem a sessão. Oito senhas erradas seguidas travam a conta por 10 minutos.

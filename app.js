@@ -6,7 +6,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const CFG = window.LISTA_CONFIG || {};
 const SF = 'https://api.scryfall.com';
 const TOKEN_KEY = 'lista-cartas-token';
-const st = { cards: [], users: {}, me: null, token: null, tab: 'procurando', mine: false, q: '', group: 'pessoa', view: 'cartas', closed: new Set(), mode: 'loading', flip: {}, modal: null, after: null };
+const st = { cards: [], users: {}, me: null, token: null, tab: 'procurando', mine: false, q: '', group: 'pessoa', view: 'cartas', closed: new Set(), selMode: false, sel: new Set(), mode: 'loading', flip: {}, modal: null, after: null };
 const PREFS_KEY = 'lista-cartas-prefs';
 try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); if (p.view === 'lista') st.view = 'lista'; if (Array.isArray(p.closed)) st.closed = new Set(p.closed.map(String)); } catch {}
 const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify({ view: st.view, closed: [...st.closed] })); } catch {} };
@@ -22,7 +22,7 @@ const ERR = {
   sem_permissao: 'Só quem cadastrou a carta pode fazer isso.', so_organizador: 'Só o organizador pode fazer isso.',
   limite_cartas: 'Você chegou ao limite de 300 cartas.', ja_resolvida: 'Essa carta já foi resolvida.',
   senha_atual_errada: 'A senha atual não confere.', usuario_nao_existe: 'Não existe ninguém com esse usuário.',
-  apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', lista_grande: 'Lista grande demais: importe até 200 linhas por vez.', carta_nao_existe: 'Essa carta não está mais na lista.'
+  apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', lista_grande: 'Lista grande demais: importe até 200 linhas por vez.', acao_invalida: 'Ação não reconhecida.', carta_nao_existe: 'Essa carta não está mais na lista.'
 };
 const errMsg = (e, fb) => { const m = String(e?.message || e || ''); if (/schema cache|PGRST20[25]/.test(m + (e?.code || ''))) return 'O banco ainda não foi preparado: rode o supabase.sql no SQL Editor do Supabase.'; const k = Object.keys(ERR).find(k => m.includes(k)); return k ? ERR[k] : fb || 'Algo deu errado. Confira a internet e tente de novo.'; };
 async function rpc(fn, args) {
@@ -54,7 +54,7 @@ async function load() {
   renderTop(); renderMain();
 }
 function setSession(r) { st.token = r.token; st.me = r.user; try { localStorage.setItem(TOKEN_KEY, r.token); } catch {} }
-function logoutLocal(quiet) { st.token = null; st.me = null; st.mine = false; try { localStorage.removeItem(TOKEN_KEY); } catch {} if (!quiet) renderAll(); }
+function logoutLocal(quiet) { st.token = null; st.me = null; st.mine = false; st.selMode = false; st.sel.clear(); renderSelBar(); try { localStorage.removeItem(TOKEN_KEY); } catch {} if (!quiet) renderAll(); }
 
 /* ---------- utilidades ---------- */
 let tt;
@@ -86,6 +86,50 @@ function confirmBox(msg, label, fn) {
 
 /* ---------- telas ---------- */
 function renderAll() { renderTop(); renderBar(); renderMain(); }
+const mine = c => !!st.me && c.user_id === st.me.id;
+const selectable = c => st.selMode && mine(c);
+const checkMark = c => selectable(c) ? `<span class="check ${st.sel.has(c.id) ? 'on' : ''}" aria-hidden="true"></span>` : '';
+// barra fixa da edição em massa
+function renderSelBar() {
+  let el = document.getElementById('selbar');
+  if (!st.selMode || !st.me) { el?.remove(); document.body.classList.remove('selecting'); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'selbar'; el.setAttribute('role', 'region'); el.setAttribute('aria-label', 'Edição em massa'); document.body.append(el); }
+  document.body.classList.add('selecting');
+  const own = new Set(st.cards.filter(mine).map(c => c.id));
+  for (const id of [...st.sel]) if (!own.has(id)) st.sel.delete(id);
+  const n = st.sel.size, vis = visible().filter(mine), allOn = vis.length && vis.every(c => st.sel.has(c.id)), dis = n ? '' : 'disabled';
+  el.innerHTML = `<div class="in"><div class="selinfo"><b>${n}</b> ${n === 1 ? 'carta selecionada' : 'cartas selecionadas'}
+      <button class="lnk" data-a="${allOn ? 'selNone' : 'selAll'}">${allOn ? 'Limpar seleção' : `Selecionar as minhas visíveis (${vis.length})`}</button></div>
+    <div class="selacts">
+      <button class="btn sm pri" data-a="bulk" data-op="ok" ${dis}>Consegui</button>
+      <button class="btn sm" data-a="bulk" data-op="procurando" ${dis}>Voltar a procurar</button>
+      <button class="btn sm" data-a="bulk" data-op="any" ${dis}>Qualquer edição</button>
+      <button class="btn sm" data-a="bulk" data-op="exact" ${dis}>Edição exata</button>
+      <button class="btn sm" data-a="bulk" data-op="nonfoil" ${dis}>Normal</button>
+      <button class="btn sm" data-a="bulk" data-op="foil" ${dis}>Foil</button>
+      <button class="btn sm" data-a="bulk" data-op="note" ${dis}>Observação…</button>
+      <button class="btn sm danger" data-a="bulk" data-op="delete" ${dis}>Excluir</button>
+    </div></div>`;
+}
+async function bulk(op) {
+  const ids = [...st.sel]; if (!ids.length) return;
+  const run = (action, p, msg) => rpc('mtg_bulk', { p_token: st.token, p_ids: ids, p_action: action, p: p || {} })
+    .then(n => { toast(msg(n)); if (action === 'delete') st.sel.clear(); load(); })
+    .catch(e => { toast(errMsg(e)); load(); });
+  const many = n => `${n} ${n === 1 ? 'carta' : 'cartas'}`;
+  if (op === 'ok') return run('ok', {}, n => `${many(n)} marcadas como resolvidas`);
+  if (op === 'procurando') return run('procurando', {}, n => `${many(n)} voltaram para "procurando"`);
+  if (op === 'any') return run('edit', { any_print: true }, n => `${many(n)} agora aceitam qualquer edição`);
+  if (op === 'exact') return run('edit', { any_print: false }, n => `${many(n)} agora pedem a edição exata`);
+  if (op === 'nonfoil' || op === 'foil') return run('edit', { finish: op }, n => `${many(n)} agora ${op === 'foil' ? 'foil' : 'normais'}`);
+  if (op === 'delete') return confirmBox(`Excluir ${many(ids.length)} da sua lista? Não dá para desfazer.`, 'Excluir', () => run('delete', {}, n => `${many(n)} excluídas`));
+  if (op === 'note') {
+    const m = modal(`<form><h2>Observação</h2><p class="mute">Vale para as ${many(ids.length)} selecionadas. Deixe em branco para apagar a observação delas.</p>
+      <input id="bn" maxlength="200" placeholder="Idioma, estado, preço máximo…" autofocus>
+      <div class="foot"><button type="button" class="btn" data-a="close">Cancelar</button><button class="btn pri">Aplicar</button></div></form>`);
+    m.querySelector('form').onsubmit = e => { e.preventDefault(); const v = m.querySelector('#bn').value; close(); run('edit', { note: v }, n => `Observação aplicada em ${many(n)}`); };
+  }
+}
 function renderTop() {
   const n = s => st.cards.filter(c => c.status === s).length;
   const who = st.me
@@ -102,7 +146,7 @@ function renderBar() {
     <div class="tabs view" role="group" aria-label="Visualização">${[['cartas', 'Cartas'], ['lista', 'Lista']].map(([k, l]) => `<button type="button" data-view="${k}" aria-pressed="${st.view === k}" class="${st.view === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <select id="group" aria-label="Organizar a lista">${[['pessoa', 'Por pessoa'], ['nome', 'Por nome da carta'], ['recentes', 'Mais recentes']].map(([k, l]) => `<option value="${k}" ${st.group === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
     ${st.me ? `<label class="chk"><input type="checkbox" id="mine" ${st.mine ? 'checked' : ''}> Só as minhas</label>` : ''}
-    <span class="spacer"></span><button class="btn sm" data-a="share">Texto para o WhatsApp</button></div>`;
+    <span class="spacer"></span>${st.me ? `<button class="btn sm ${st.selMode ? 'pri' : ''}" data-a="selMode" aria-pressed="${st.selMode}">${st.selMode ? 'Concluir edição' : 'Editar várias'}</button>` : ''}<button class="btn sm" data-a="share">Texto para o WhatsApp</button></div>`;
 }
 function visible() {
   const q = norm(st.q);
@@ -112,7 +156,7 @@ function visible() {
 }
 const byName = (a, b) => a.name.localeCompare(b.name);
 function renderMain() {
-  const main = h => { $('#main').innerHTML = `<div class="wrap">${h}</div>`; };
+  const main = h => { $('#main').innerHTML = `<div class="wrap">${h}</div>`; renderSelBar(); };
   if (st.mode === 'noconfig') return main(`<div class="empty"><h2>Falta configurar</h2><p>Preencha o config.js com o endereço e a chave do Supabase.</p></div>`);
   if (st.mode === 'loading') return main(`<p class="empty">Carregando a lista…</p>`);
   if (st.mode === 'error') return main(`<div class="empty"><h2>Não deu para carregar a lista</h2><p>Confira a internet. Se for a primeira vez, rode o supabase.sql no projeto.</p><button class="btn" data-a="reload">Tentar de novo</button></div>`);
@@ -150,9 +194,9 @@ function actions(c) {
 const statusTag = c => c.status === 'ok' ? '<span class="st ok">Resolvida</span>' : c.status === 'achada' ? '<span class="st achada">Achada</span>' : '<span class="st procurando">Procurando</span>';
 // linha da visualização em lista
 function lrow(c) {
-  const src = safeImg(c.img), fin = finTxt(c.finish), acts = actions(c);
-  return `<div class="lrow ${c.status}" data-id="${esc(c.id)}">
-    <button class="lthumb" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(size(src, 'small'))}" alt="" loading="lazy">` : ''}</button>
+  const src = safeImg(c.img), fin = finTxt(c.finish), acts = st.selMode ? '' : actions(c), pickable = selectable(c);
+  return `<div class="lrow ${c.status}${pickable ? ' pickable' : ''}${st.sel.has(c.id) ? ' picked' : ''}" data-id="${esc(c.id)}"${pickable ? ' data-a="pick"' : ''}>
+    <button class="lthumb" data-a="${pickable ? 'pick' : 'zoom'}" aria-label="${pickable ? (st.sel.has(c.id) ? 'Desmarcar ' : 'Selecionar ') + esc(title(c)) : 'Ver ' + esc(title(c)) + ' maior'}"${pickable ? ` aria-pressed="${st.sel.has(c.id)}"` : ''}>${checkMark(c)}${src ? `<img src="${esc(size(src, 'small'))}" alt="" loading="lazy">` : ''}</button>
     <span class="lqty">${c.qty}×</span>
     <div class="linfo"><div class="lname">${esc(title(c))}${fin ? `<span class="pill f">${fin}</span>` : ''}</div>
       <div class="lsub">${c.any_print ? '<b class="any">Qualquer edição</b>' : `${esc(where(c))} · ${esc(c.set_name || '')}`}${st.group !== 'pessoa' ? ` · para <b>${esc(nick(c.user_id))}</b>` : ''}${c.note ? ` · <i>${esc(c.note)}</i>` : ''}</div>
@@ -165,9 +209,9 @@ function slot(c) {
   const back = st.flip[c.id] && safeImg(c.img_back);
   const src = back || safeImg(c.img);
   const fin = finTxt(c.finish);
-  const acts = actions(c);
-  return `<article class="slot ${c.status}" data-id="${esc(c.id)}">
-    <div class="pocket"><button class="art" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(src)}" alt="${esc(title(c))}, ${esc(c.set_name || c.set_code)}" loading="lazy">` : `<span class="alt">${esc(title(c))}</span>`}${fin ? '<span class="foil"></span>' : ''}${c.status === 'ok' ? '<span class="stamp">Resolvida</span>' : ''}</button>
+  const acts = st.selMode ? '' : actions(c), pickable = selectable(c);
+  return `<article class="slot ${c.status}${pickable ? ' pickable' : ''}${st.sel.has(c.id) ? ' picked' : ''}" data-id="${esc(c.id)}">
+    <div class="pocket">${checkMark(c)}<button class="art" data-a="${pickable ? 'pick' : 'zoom'}" aria-label="${pickable ? (st.sel.has(c.id) ? 'Desmarcar ' : 'Selecionar ') + esc(title(c)) : 'Ver ' + esc(title(c)) + ' maior'}"${pickable ? ` aria-pressed="${st.sel.has(c.id)}"` : ''}>${src ? `<img src="${esc(src)}" alt="${esc(title(c))}, ${esc(c.set_name || c.set_code)}" loading="lazy">` : `<span class="alt">${esc(title(c))}</span>`}${fin ? '<span class="foil"></span>' : ''}${c.status === 'ok' ? '<span class="stamp">Resolvida</span>' : ''}</button>
       ${c.qty > 1 ? `<span class="qty">${c.qty}×</span>` : ''}${safeImg(c.img_back) ? `<button class="flip" data-a="flip" aria-label="Virar a carta" title="Virar">⟲</button>` : ''}</div>
     <div class="tag"><h3>${esc(title(c))}${fin ? `<span class="pill f">${fin}</span>` : ''}</h3>
       <div class="set">${c.any_print ? '<b class="any">Qualquer edição</b>' : `<b>${esc(where(c))}</b> · ${esc(c.set_name || '')}${c.lang && c.lang !== 'en' ? ' · ' + esc(c.lang.toUpperCase()) : ''}`}</div>
@@ -187,6 +231,11 @@ document.addEventListener('click', e => {
   if (a.startsWith('ad-')) return;
   switch (a) {
     case 'close': return close();
+    case 'selMode': st.selMode = !st.selMode; st.sel.clear(); if (st.selMode && st.tab !== 'todas' && !st.cards.some(c => mine(c) && (c.status === st.tab))) st.tab = 'todas'; renderBar(); renderMain(); if (st.selMode) toast('Toque nas suas cartas para selecionar'); return;
+    case 'pick': if (c && selectable(c)) { st.sel.has(c.id) ? st.sel.delete(c.id) : st.sel.add(c.id); renderMain(); } return;
+    case 'selAll': for (const x of visible()) if (mine(x)) st.sel.add(x.id); return renderMain();
+    case 'selNone': st.sel.clear(); return renderMain();
+    case 'bulk': return bulk(t.dataset.op);
     case 'gtoggle': { const g = t.dataset.g; st.closed.has(g) ? st.closed.delete(g) : st.closed.add(g); savePrefs(); renderMain(); return document.querySelector(`[data-g="${CSS.escape(g)}"]`)?.focus(); }
     case 'closeAll': { for (const c of visible()) st.closed.add(c.user_id); savePrefs(); return renderMain(); }
     case 'openAll': { st.closed.clear(); savePrefs(); return renderMain(); }
