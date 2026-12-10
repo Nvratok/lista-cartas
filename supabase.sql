@@ -298,3 +298,6 @@ to anon, authenticated;
 do $$ begin
   begin alter publication supabase_realtime add table public.mtg_cards; exception when others then null; end;
 end $$;
+
+-- Avisa a API para enxergar as tabelas e funções novas na hora
+notify pgrst, 'reload schema';
