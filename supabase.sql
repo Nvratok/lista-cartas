@@ -22,13 +22,18 @@ create table if not exists public.mtg_users (
   created_at timestamptz not null default now()
 );
 
--- Sessões: só o hash do token fica no banco.
-create table if not exists public.mtg_sessions (
+-- Sessões: só o hash do token fica no banco, numa parte que a API não expõe.
+do $$ begin
+  if to_regclass('public.mtg_sessions') is not null and to_regclass('mtg_private.mtg_sessions') is null then
+    alter table public.mtg_sessions set schema mtg_private;
+  end if;
+end $$;
+create table if not exists mtg_private.mtg_sessions (
   token_hash text primary key,
   user_id uuid not null references public.mtg_users(id) on delete cascade,
   expires_at timestamptz not null default now() + interval '90 days'
 );
-create index if not exists mtg_sessions_user_idx on public.mtg_sessions(user_id);
+create index if not exists mtg_sessions_user_idx on mtg_private.mtg_sessions(user_id);
 
 -- Cartas procuradas: cada linha é uma impressão (id do Scryfall), exata ou só ilustrativa.
 create table if not exists public.mtg_cards (
@@ -61,10 +66,11 @@ create index if not exists mtg_cards_found_idx on public.mtg_cards(found_by);
 
 -- Leitura aberta (a lista aparece para quem abrir o link); escrita só pelas funções.
 alter table public.mtg_users enable row level security;
-alter table public.mtg_sessions enable row level security;
+alter table mtg_private.mtg_sessions enable row level security;
 alter table public.mtg_cards enable row level security;
 
-revoke all on public.mtg_users, public.mtg_sessions, public.mtg_cards from anon, authenticated;
+revoke all on public.mtg_users, public.mtg_cards from anon, authenticated;
+revoke all on mtg_private.mtg_sessions from public, anon, authenticated;
 grant select (id, username, nick, is_admin, created_at) on public.mtg_users to anon, authenticated;
 grant select on public.mtg_cards to anon, authenticated;
 
@@ -72,7 +78,7 @@ drop policy if exists "ler contas" on public.mtg_users;
 create policy "ler contas" on public.mtg_users for select to anon, authenticated using (true);
 drop policy if exists "ler cartas" on public.mtg_cards;
 create policy "ler cartas" on public.mtg_cards for select to anon, authenticated using (true);
--- mtg_sessions fica sem regra de leitura: ninguém lê pela API.
+-- mtg_sessions fica em mtg_private, fora da API.
 
 /* ---------- apoio (schema mtg_private, fora da API) ---------- */
 
@@ -86,7 +92,7 @@ create or replace function mtg_private.mtg_uid(p_token text) returns uuid
 language plpgsql stable security definer set search_path = public, extensions as $$
 declare u uuid;
 begin
-  select user_id into u from public.mtg_sessions
+  select user_id into u from mtg_private.mtg_sessions
    where token_hash = mtg_private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
   if u is null then raise exception 'sessao_invalida'; end if;
   return u;
@@ -96,8 +102,8 @@ create or replace function mtg_private.mtg_new_session(p_user uuid) returns text
 language plpgsql security definer set search_path = public, extensions as $$
 declare t text := encode(extensions.gen_random_bytes(32), 'hex');
 begin
-  delete from public.mtg_sessions where expires_at < now();
-  insert into public.mtg_sessions(token_hash, user_id) values (mtg_private.mtg_hash(t), p_user);
+  delete from mtg_private.mtg_sessions where expires_at < now();
+  insert into mtg_private.mtg_sessions(token_hash, user_id) values (mtg_private.mtg_hash(t), p_user);
   return t;
 end $$;
 
@@ -114,10 +120,10 @@ $$;
 
 revoke all on all functions in schema mtg_private from public, anon, authenticated;
 
-/* ---------- funções chamadas pelo site ---------- */
+/* ---------- funções do site: o miolo fica em mtg_private (fora da API); em public só ficam as portas (mais abaixo) ---------- */
 
 -- Cadastro: usuário (3 a 20 letras minúsculas, números, _ ou .), apelido e senha (6+).
-create or replace function public.mtg_signup(p_user text, p_nick text, p_pass text) returns jsonb
+create or replace function mtg_private.mtg_signup(p_user text, p_nick text, p_pass text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare u text := lower(trim(coalesce(p_user, ''))); n text := trim(coalesce(p_nick, '')); new_id uuid;
 begin
@@ -134,7 +140,7 @@ end $$;
 
 -- Login. Devolve {error} em vez de erro para não desfazer a contagem de tentativas.
 -- 8 senhas erradas seguidas travam a conta por 10 minutos.
-create or replace function public.mtg_login(p_user text, p_pass text) returns jsonb
+create or replace function mtg_private.mtg_login(p_user text, p_pass text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare r public.mtg_users;
 begin
@@ -157,23 +163,23 @@ begin
   return jsonb_build_object('token', mtg_private.mtg_new_session(r.id), 'user', mtg_private.mtg_user_json(r.id));
 end $$;
 
-create or replace function public.mtg_logout(p_token text) returns void
+create or replace function mtg_private.mtg_logout(p_token text) returns void
 language sql security definer set search_path = public, extensions as $$
-  delete from public.mtg_sessions where token_hash = mtg_private.mtg_hash(coalesce(p_token, ''))
+  delete from mtg_private.mtg_sessions where token_hash = mtg_private.mtg_hash(coalesce(p_token, ''))
 $$;
 
 -- Quem sou eu? null se a sessão expirou.
-create or replace function public.mtg_me(p_token text) returns jsonb
+create or replace function mtg_private.mtg_me(p_token text) returns jsonb
 language plpgsql stable security definer set search_path = public, extensions as $$
 declare u uuid;
 begin
-  select user_id into u from public.mtg_sessions
+  select user_id into u from mtg_private.mtg_sessions
    where token_hash = mtg_private.mtg_hash(coalesce(p_token, '')) and expires_at > now();
   if u is null then return null; end if;
   return mtg_private.mtg_user_json(u);
 end $$;
 
-create or replace function public.mtg_set_nick(p_token text, p_nick text) returns void
+create or replace function mtg_private.mtg_set_nick(p_token text, p_nick text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare n text := trim(coalesce(p_nick, ''));
 begin
@@ -181,7 +187,7 @@ begin
   update public.mtg_users set nick = n where id = mtg_private.mtg_uid(p_token);
 end $$;
 
-create or replace function public.mtg_change_password(p_token text, p_old text, p_new text) returns void
+create or replace function mtg_private.mtg_change_password(p_token text, p_old text, p_new text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); h text;
 begin
@@ -189,11 +195,11 @@ begin
   if extensions.crypt(coalesce(p_old, ''), h) <> h then raise exception 'senha_atual_errada'; end if;
   if char_length(coalesce(p_new, '')) < 6 or char_length(p_new) > 72 then raise exception 'senha_curta'; end if;
   update public.mtg_users set pass_hash = extensions.crypt(p_new, extensions.gen_salt('bf', 10)) where id = u;
-  delete from public.mtg_sessions where user_id = u and token_hash <> mtg_private.mtg_hash(p_token);
+  delete from mtg_private.mtg_sessions where user_id = u and token_hash <> mtg_private.mtg_hash(p_token);
 end $$;
 
 -- Organizador troca a senha de alguém que esqueceu.
-create or replace function public.mtg_admin_reset(p_token text, p_user text, p_new text) returns void
+create or replace function mtg_private.mtg_admin_reset(p_token text, p_user text, p_new text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare me uuid := mtg_private.mtg_uid(p_token); target uuid;
 begin
@@ -202,11 +208,11 @@ begin
   select id into target from public.mtg_users where username = lower(trim(coalesce(p_user, '')));
   if target is null then raise exception 'usuario_nao_existe'; end if;
   update public.mtg_users set pass_hash = extensions.crypt(p_new, extensions.gen_salt('bf', 10)), failed = 0, locked_until = null where id = target;
-  delete from public.mtg_sessions where user_id = target;
+  delete from mtg_private.mtg_sessions where user_id = target;
 end $$;
 
 -- Adicionar carta à minha lista (até 300 por pessoa). Repetida ainda procurada: soma a quantidade.
-create or replace function public.mtg_add_card(p_token text, p jsonb) returns uuid
+create or replace function mtg_private.mtg_add_card(p_token text, p jsonb) returns uuid
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); new_id uuid; anyp boolean := coalesce((p->>'any_print')::boolean, false);
 begin
@@ -233,7 +239,7 @@ begin
 end $$;
 
 -- Adicionar várias de uma vez (lista colada). Tudo ou nada: se uma falhar, nenhuma entra.
-create or replace function public.mtg_add_cards(p_token text, p jsonb) returns int
+create or replace function mtg_private.mtg_add_cards(p_token text, p jsonb) returns int
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); c jsonb; n int := 0;
 begin
@@ -241,14 +247,14 @@ begin
   if jsonb_array_length(p) > 200 then raise exception 'lista_grande'; end if;
   if (select count(*) from public.mtg_cards where user_id = u) + jsonb_array_length(p) > 300 then raise exception 'limite_cartas'; end if;
   for c in select * from jsonb_array_elements(p) loop
-    perform public.mtg_add_card(p_token, c);
+    perform mtg_private.mtg_add_card(p_token, c);
     n := n + 1;
   end loop;
   return n;
 end $$;
 
 -- Dono (ou organizador) muda quantidade, acabamento, observação e "qualquer impressão".
-create or replace function public.mtg_edit_card(p_token text, p_id uuid, p jsonb) returns void
+create or replace function mtg_private.mtg_edit_card(p_token text, p_id uuid, p jsonb) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); owner uuid;
 begin
@@ -268,7 +274,7 @@ end $$;
 --   achada     qualquer pessoa logada avisa que encontrou (com onde/quanto)
 --   procurando volta ao início: dono, organizador ou quem marcou como achada
 --   ok         dono ou organizador confirma que conseguiu a carta
-create or replace function public.mtg_set_status(p_token text, p_id uuid, p_status text, p_note text default null) returns void
+create or replace function mtg_private.mtg_set_status(p_token text, p_id uuid, p_status text, p_note text default null) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); c public.mtg_cards; adm boolean := mtg_private.mtg_is_admin(u);
 begin
@@ -289,7 +295,7 @@ begin
   end if;
 end $$;
 
-create or replace function public.mtg_delete_card(p_token text, p_id uuid) returns void
+create or replace function mtg_private.mtg_delete_card(p_token text, p_id uuid) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); owner uuid;
 begin
@@ -300,7 +306,7 @@ begin
 end $$;
 
 -- Edição em massa das próprias cartas: ok, procurando, edit (finish, any_print, note) ou delete.
-create or replace function public.mtg_bulk(p_token text, p_ids uuid[], p_action text, p jsonb default '{}'::jsonb) returns int
+create or replace function mtg_private.mtg_bulk(p_token text, p_ids uuid[], p_action text, p jsonb default '{}'::jsonb) returns int
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); n int;
 begin
@@ -328,7 +334,7 @@ begin
 end $$;
 
 -- Organizador apaga todas as cartas já resolvidas.
-create or replace function public.mtg_clear_done(p_token text) returns int
+create or replace function mtg_private.mtg_clear_done(p_token text) returns int
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); n int;
 begin
@@ -338,18 +344,57 @@ begin
   return n;
 end $$;
 
-revoke execute on function
-  public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
-  public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
-  public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
-  public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text)
-from public;
-grant execute on function
-  public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
-  public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
-  public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
-  public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text)
-to anon, authenticated;
+/* ---------- portas da API: funções simples (sem permissão especial) que só repassam ao miolo ---------- */
+
+create or replace function public.mtg_signup(p_user text, p_nick text, p_pass text) returns jsonb
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_signup(p_user, p_nick, p_pass) $$;
+
+create or replace function public.mtg_login(p_user text, p_pass text) returns jsonb
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_login(p_user, p_pass) $$;
+
+create or replace function public.mtg_logout(p_token text) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_logout(p_token) $$;
+
+create or replace function public.mtg_me(p_token text) returns jsonb
+language sql stable security invoker set search_path = '' as $$ select mtg_private.mtg_me(p_token) $$;
+
+create or replace function public.mtg_set_nick(p_token text, p_nick text) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_set_nick(p_token, p_nick) $$;
+
+create or replace function public.mtg_change_password(p_token text, p_old text, p_new text) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_change_password(p_token, p_old, p_new) $$;
+
+create or replace function public.mtg_admin_reset(p_token text, p_user text, p_new text) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_admin_reset(p_token, p_user, p_new) $$;
+
+create or replace function public.mtg_add_card(p_token text, p jsonb) returns uuid
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_add_card(p_token, p) $$;
+
+create or replace function public.mtg_add_cards(p_token text, p jsonb) returns int
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_add_cards(p_token, p) $$;
+
+create or replace function public.mtg_edit_card(p_token text, p_id uuid, p jsonb) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_edit_card(p_token, p_id, p) $$;
+
+create or replace function public.mtg_set_status(p_token text, p_id uuid, p_status text, p_note text default null) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_set_status(p_token, p_id, p_status, p_note) $$;
+
+create or replace function public.mtg_delete_card(p_token text, p_id uuid) returns void
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_delete_card(p_token, p_id) $$;
+
+create or replace function public.mtg_bulk(p_token text, p_ids uuid[], p_action text, p jsonb default '{}'::jsonb) returns int
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_bulk(p_token, p_ids, p_action, p) $$;
+
+create or replace function public.mtg_clear_done(p_token text) returns int
+language sql security invoker set search_path = '' as $$ select mtg_private.mtg_clear_done(p_token) $$;
+
+
+-- Quem usa o site só pode chamar as portas e o miolo delas; as funções de apoio e a tabela de sessões continuam fechadas.
+revoke all on all functions in schema mtg_private from public, anon, authenticated;
+grant usage on schema mtg_private to anon, authenticated;
+grant execute on function mtg_private.mtg_signup(text, text, text), mtg_private.mtg_login(text, text), mtg_private.mtg_logout(text), mtg_private.mtg_me(text), mtg_private.mtg_set_nick(text, text), mtg_private.mtg_change_password(text, text, text), mtg_private.mtg_admin_reset(text, text, text), mtg_private.mtg_add_card(text, jsonb), mtg_private.mtg_add_cards(text, jsonb), mtg_private.mtg_edit_card(text, uuid, jsonb), mtg_private.mtg_set_status(text, uuid, text, text), mtg_private.mtg_delete_card(text, uuid), mtg_private.mtg_bulk(text, uuid[], text, jsonb), mtg_private.mtg_clear_done(text) to anon, authenticated;
+revoke execute on function public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text), public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text), public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text), public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text) from public;
+grant execute on function public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text), public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text), public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text), public.mtg_delete_card(text, uuid), public.mtg_bulk(text, uuid[], text, jsonb), public.mtg_clear_done(text) to anon, authenticated;
 
 -- Atualização ao vivo da lista
 do $$ begin
