@@ -13,7 +13,7 @@ Site estático (GitHub Pages) com banco no Supabase, no mesmo esquema do organiz
 
 ## Colocar no ar
 
-1. **Banco**: no Supabase, abra *SQL Editor*, cole o `supabase.sql` inteiro e clique em *Run*. Ele usa só tabelas com prefixo `mtg_`, então pode ser o mesmo projeto do organizador de torneios (o `config.js` já aponta para ele). Não precisa mexer em nenhuma configuração de Auth.
+1. **Banco**: no Supabase, abra *SQL Editor*, cole o `supabase.sql` inteiro e clique em *Run*. O projeto é o `qtkknazvnkqmjcvfmewc`, separado do organizador de torneios (o `config.js` já aponta para ele). Não precisa mexer em nenhuma configuração de Auth.
 2. **Site**: crie um repositório novo no GitHub (ex.: `lista-cartas`), envie todos os arquivos desta pasta, e em *Settings › Pages* escolha *Deploy from a branch*, branch `main`, pasta `/ (root)`.
 3. Em um ou dois minutos o site fica em `https://nvratok.github.io/lista-cartas/`. Mande esse link no grupo.
 

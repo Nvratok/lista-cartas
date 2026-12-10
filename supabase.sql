@@ -4,8 +4,7 @@
 -- O cadastro é por usuário e senha, sem e-mail: as contas ficam na tabela mtg_users
 -- (senha guardada com bcrypt), e quem está logado recebe um token de sessão.
 -- Todas as escritas passam pelas funções abaixo, que conferem o token.
--- Tudo usa o prefixo mtg_, então dá para rodar no mesmo projeto do organizador de torneios
--- sem mexer nas tabelas nem nas contas de lá.
+-- Projeto Supabase próprio da lista de cartas (separado do organizador de torneios).
 
 create extension if not exists pgcrypto with schema extensions;
 create schema if not exists mtg_private;
