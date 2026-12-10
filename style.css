@@ -154,3 +154,6 @@ textarea.out{min-height:240px;font:14px/1.45 ui-monospace,Menlo,monospace}
 .top .btn.ghost{background:rgba(42,11,50,.75);border-color:rgba(253,248,232,.35)}
 .group h2 small{text-transform:none;letter-spacing:0}
 @media(max-width:600px){.bar .tabs{flex:1 1 100%}.bar .tabs button{flex:1 1 auto;padding:8px 6px;font-size:13px}}
+/* botão de adicionar no topo: creme, para ler bem sobre o roxo e sobre a faixa laranja */
+.top .btn.pri{background:var(--ink);border-color:var(--ink);color:var(--deep);box-shadow:0 4px 14px rgba(0,0,0,.3)}
+.top .btn.pri:hover{background:#fff}
