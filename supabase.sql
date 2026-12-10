@@ -30,7 +30,7 @@ create table if not exists public.mtg_sessions (
 );
 create index if not exists mtg_sessions_user_idx on public.mtg_sessions(user_id);
 
--- Cartas procuradas: cada linha é uma impressão exata (id do Scryfall).
+-- Cartas procuradas: cada linha é uma impressão (id do Scryfall), exata ou só ilustrativa.
 create table if not exists public.mtg_cards (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.mtg_users(id) on delete cascade,
@@ -54,6 +54,8 @@ create table if not exists public.mtg_cards (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+-- any_print: qualquer impressão serve; a impressão guardada só ilustra a carta.
+alter table public.mtg_cards add column if not exists any_print boolean not null default false;
 create index if not exists mtg_cards_user_idx on public.mtg_cards(user_id);
 create index if not exists mtg_cards_found_idx on public.mtg_cards(found_by);
 
@@ -203,22 +205,49 @@ begin
   delete from public.mtg_sessions where user_id = target;
 end $$;
 
--- Adicionar carta à minha lista (até 300 por pessoa).
+-- Adicionar carta à minha lista (até 300 por pessoa). Repetida ainda procurada: soma a quantidade.
 create or replace function public.mtg_add_card(p_token text, p jsonb) returns uuid
 language plpgsql security definer set search_path = public, extensions as $$
-declare u uuid := mtg_private.mtg_uid(p_token); new_id uuid;
+declare u uuid := mtg_private.mtg_uid(p_token); new_id uuid; anyp boolean := coalesce((p->>'any_print')::boolean, false);
 begin
+  -- A mesma carta ainda procurada (mesma impressão, ou mesmo nome se qualquer uma serve) só soma a quantidade.
+  select id into new_id from public.mtg_cards
+   where user_id = u and status = 'procurando' and any_print = anyp
+     and finish = coalesce(nullif(p->>'finish', ''), 'nonfoil')
+     and (case when anyp then name = p->>'name' else scryfall_id = p->>'scryfall_id' end)
+   limit 1;
+  if new_id is not null then
+    update public.mtg_cards set qty = least(99, qty + coalesce((p->>'qty')::int, 1)), updated_at = now(),
+      note = coalesce(note, nullif(trim(coalesce(p->>'note', '')), '')) where id = new_id;
+    return new_id;
+  end if;
   if (select count(*) from public.mtg_cards where user_id = u) >= 300 then raise exception 'limite_cartas'; end if;
   insert into public.mtg_cards(user_id, scryfall_id, name, printed_name, set_code, set_name, number, lang, rarity,
-                               img, img_back, uri, finish, qty, note)
+                               img, img_back, uri, finish, qty, note, any_print)
   values (u, p->>'scryfall_id', p->>'name', nullif(p->>'printed_name', ''), p->>'set_code', p->>'set_name', p->>'number',
           coalesce(nullif(p->>'lang', ''), 'en'), p->>'rarity', nullif(p->>'img', ''), nullif(p->>'img_back', ''), nullif(p->>'uri', ''),
-          coalesce(nullif(p->>'finish', ''), 'nonfoil'), coalesce((p->>'qty')::int, 1), nullif(trim(coalesce(p->>'note', '')), ''))
+          coalesce(nullif(p->>'finish', ''), 'nonfoil'), coalesce((p->>'qty')::int, 1), nullif(trim(coalesce(p->>'note', '')), ''),
+          coalesce((p->>'any_print')::boolean, false))
   returning id into new_id;
   return new_id;
 end $$;
 
--- Dono (ou organizador) muda quantidade, acabamento e observação.
+-- Adicionar várias de uma vez (lista colada). Tudo ou nada: se uma falhar, nenhuma entra.
+create or replace function public.mtg_add_cards(p_token text, p jsonb) returns int
+language plpgsql security definer set search_path = public, extensions as $$
+declare u uuid := mtg_private.mtg_uid(p_token); c jsonb; n int := 0;
+begin
+  if jsonb_typeof(p) <> 'array' or jsonb_array_length(p) = 0 then return 0; end if;
+  if jsonb_array_length(p) > 200 then raise exception 'lista_grande'; end if;
+  if (select count(*) from public.mtg_cards where user_id = u) + jsonb_array_length(p) > 300 then raise exception 'limite_cartas'; end if;
+  for c in select * from jsonb_array_elements(p) loop
+    perform public.mtg_add_card(p_token, c);
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- Dono (ou organizador) muda quantidade, acabamento, observação e "qualquer impressão".
 create or replace function public.mtg_edit_card(p_token text, p_id uuid, p jsonb) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare u uuid := mtg_private.mtg_uid(p_token); owner uuid;
@@ -230,6 +259,7 @@ begin
     qty = coalesce((p->>'qty')::int, qty),
     finish = coalesce(nullif(p->>'finish', ''), finish),
     note = case when p ? 'note' then nullif(trim(coalesce(p->>'note', '')), '') else note end,
+    any_print = coalesce((p->>'any_print')::boolean, any_print),
     updated_at = now()
   where id = p_id;
 end $$;
@@ -283,13 +313,13 @@ end $$;
 revoke execute on function
   public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
   public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
-  public.mtg_add_card(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
+  public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
   public.mtg_delete_card(text, uuid), public.mtg_clear_done(text)
 from public;
 grant execute on function
   public.mtg_signup(text, text, text), public.mtg_login(text, text), public.mtg_logout(text), public.mtg_me(text),
   public.mtg_set_nick(text, text), public.mtg_change_password(text, text, text), public.mtg_admin_reset(text, text, text),
-  public.mtg_add_card(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
+  public.mtg_add_card(text, jsonb), public.mtg_add_cards(text, jsonb), public.mtg_edit_card(text, uuid, jsonb), public.mtg_set_status(text, uuid, text, text),
   public.mtg_delete_card(text, uuid), public.mtg_clear_done(text)
 to anon, authenticated;
 

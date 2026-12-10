@@ -19,7 +19,7 @@ const ERR = {
   sem_permissao: 'Só quem cadastrou a carta pode fazer isso.', so_organizador: 'Só o organizador pode fazer isso.',
   limite_cartas: 'Você chegou ao limite de 300 cartas.', ja_resolvida: 'Essa carta já foi resolvida.',
   senha_atual_errada: 'A senha atual não confere.', usuario_nao_existe: 'Não existe ninguém com esse usuário.',
-  apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', carta_nao_existe: 'Essa carta não está mais na lista.'
+  apelido_invalido: 'O apelido precisa ter de 1 a 40 caracteres.', lista_grande: 'Lista grande demais: importe até 200 linhas por vez.', carta_nao_existe: 'Essa carta não está mais na lista.'
 };
 const errMsg = (e, fb) => { const m = String(e?.message || e || ''); if (/schema cache|PGRST20[25]/.test(m + (e?.code || ''))) return 'O banco ainda não foi preparado: rode o supabase.sql no SQL Editor do Supabase.'; const k = Object.keys(ERR).find(k => m.includes(k)); return k ? ERR[k] : fb || 'Algo deu errado. Confira a internet e tente de novo.'; };
 async function rpc(fn, args) {
@@ -62,6 +62,7 @@ const safeUri = u => typeof u === 'string' && u.startsWith('https://scryfall.com
 const size = (u, s) => u.replace(/\/(small|normal|large)\//, `/${s}/`);
 const nick = id => st.users[id]?.nick || 'Alguém';
 const title = c => c.printed_name && c.printed_name !== c.name ? `${c.printed_name} (${c.name})` : c.name;
+const where = c => c.any_print ? 'qualquer edição' : `${String(c.set_code).toUpperCase()} #${c.number}`;
 const finTxt = f => f === 'foil' ? 'foil' : f === 'etched' ? 'etched' : '';
 const need = fn => st.me ? fn() : authModal('in', fn);
 function modal(html, cls = '') {
@@ -103,7 +104,7 @@ function visible() {
   const q = norm(st.q);
   return st.cards.filter(c => (st.tab === 'todas' || c.status === st.tab)
     && (!st.mine || (st.me && c.user_id === st.me.id))
-    && (!q || norm([c.name, c.printed_name, c.set_name, c.set_code, c.number, nick(c.user_id), st.users[c.user_id]?.username, c.note].join(' ')).includes(q)));
+    && (!q || norm([c.name, c.printed_name, c.set_name, c.set_code, c.number, c.any_print ? 'qualquer edicao' : '', nick(c.user_id), st.users[c.user_id]?.username, c.note].join(' ')).includes(q)));
 }
 const byName = (a, b) => a.name.localeCompare(b.name);
 function renderMain() {
@@ -142,7 +143,7 @@ function slot(c) {
     <div class="pocket"><button class="art" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(src)}" alt="${esc(title(c))}, ${esc(c.set_name || c.set_code)}" loading="lazy">` : `<span class="alt">${esc(title(c))}</span>`}${fin ? '<span class="foil"></span>' : ''}${c.status === 'ok' ? '<span class="stamp">Resolvida</span>' : ''}</button>
       ${c.qty > 1 ? `<span class="qty">${c.qty}×</span>` : ''}${safeImg(c.img_back) ? `<button class="flip" data-a="flip" aria-label="Virar a carta" title="Virar">⟲</button>` : ''}</div>
     <div class="tag"><h3>${esc(title(c))}${fin ? `<span class="pill f">${fin}</span>` : ''}</h3>
-      <div class="set"><b>${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}</b> · ${esc(c.set_name || '')}${c.lang && c.lang !== 'en' ? ' · ' + esc(c.lang.toUpperCase()) : ''}</div>
+      <div class="set">${c.any_print ? '<b class="any">Qualquer edição</b>' : `<b>${esc(where(c))}</b> · ${esc(c.set_name || '')}${c.lang && c.lang !== 'en' ? ' · ' + esc(c.lang.toUpperCase()) : ''}`}</div>
       ${st.group !== 'pessoa' ? `<div class="for">Para <b>${esc(nick(c.user_id))}</b></div>` : ''}
       ${c.note ? `<div class="obs">${esc(c.note)}</div>` : ''}
       ${c.found_by && c.status !== 'procurando' ? `<div class="found"><b>Achada por ${esc(nick(c.found_by))}</b>${c.found_note ? ': ' + esc(c.found_note) : ''}</div>` : ''}
@@ -228,7 +229,7 @@ function accountModal() {
 }
 
 function foundModal(c) {
-  const m = modal(`<form><h2>Achei!</h2><p>Avise <b>${esc(nick(c.user_id))}</b> que você encontrou <b>${esc(title(c))}</b> (${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}${finTxt(c.finish) ? ', ' + finTxt(c.finish) : ''}).</p>
+  const m = modal(`<form><h2>Achei!</h2><p>Avise <b>${esc(nick(c.user_id))}</b> que você encontrou <b>${esc(title(c))}</b> (${esc(where(c))}${finTxt(c.finish) ? ', ' + finTxt(c.finish) : ''}).</p>
     <label for="fn">Onde está e quanto custa? (opcional)</label><input id="fn" maxlength="200" placeholder="Ex.: estande da entrada, mesa 12, R$ 25" autofocus>
     <div class="foot"><button type="button" class="btn" data-a="close">Cancelar</button><button class="btn gold">Avisar</button></div></form>`);
   m.querySelector('form').onsubmit = e => { e.preventDefault(); const note = m.querySelector('#fn').value; close(); call('mtg_set_status', { p_id: c.id, p_status: 'achada', p_note: note }, `Avisado! ${nick(c.user_id)} vai ver na lista.`).catch(() => {}); };
@@ -237,7 +238,8 @@ function foundModal(c) {
 function editModal(c) {
   let fin = c.finish;
   const m = modal(`<form><h2>Editar</h2><div class="chosen"><img src="${esc(safeImg(c.img))}" alt=""><div>
-    <p style="margin:0"><b>${esc(title(c))}</b><br><span class="mute">${esc(String(c.set_code).toUpperCase())} #${esc(c.number)} · ${esc(c.set_name || '')}</span></p>
+    <p style="margin:0"><b>${esc(title(c))}</b><br><span class="mute">${esc(c.set_name || '')} · ${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}</span></p>
+    <label class="chk"><input type="checkbox" id="eany" ${c.any_print ? 'checked' : ''}> Qualquer impressão serve</label>
     <label>Acabamento</label><div class="seg">${['nonfoil', 'foil', 'etched'].map(f => `<button type="button" data-f="${f}" class="${fin === f ? 'on' : ''}">${f === 'nonfoil' ? 'Normal' : finTxt(f)}</button>`).join('')}</div>
     <label for="eq">Quantidade</label><input id="eq" type="number" min="1" max="99" value="${c.qty}" inputmode="numeric">
     <label for="eo">Observação</label><input id="eo" maxlength="200" value="${esc(c.note || '')}" placeholder="Idioma, estado, preço máximo…"></div></div>
@@ -247,14 +249,14 @@ function editModal(c) {
   m.querySelector('form').onsubmit = e => {
     e.preventDefault();
     const qty = Math.max(1, Math.min(99, parseInt(m.querySelector('#eq').value, 10) || 1));
-    close(); call('mtg_edit_card', { p_id: c.id, p: { qty, finish: fin, note: m.querySelector('#eo').value } }, 'Salvo').catch(() => {});
+    close(); call('mtg_edit_card', { p_id: c.id, p: { qty, finish: fin, note: m.querySelector('#eo').value, any_print: m.querySelector('#eany').checked } }, 'Salvo').catch(() => {});
   };
 }
 
 function zoomModal(c) {
   const back = st.flip[c.id] && safeImg(c.img_back), src = back || safeImg(c.img), uri = safeUri(c.uri);
   const m = modal(`<div class="zoom">${src ? `<img src="${esc(size(src, 'large'))}" alt="${esc(title(c))}">` : ''}
-    <p style="margin:0;text-align:center"><b>${esc(title(c))}</b><br><span class="mute">${esc(c.set_name || '')} · ${esc(String(c.set_code).toUpperCase())} #${esc(c.number)}${finTxt(c.finish) ? ' · ' + finTxt(c.finish) : ''} · para ${esc(nick(c.user_id))}</span></p>
+    <p style="margin:0;text-align:center"><b>${esc(title(c))}</b><br><span class="mute">${c.any_print ? 'Qualquer edição serve (imagem ilustrativa)' : esc(c.set_name || '') + ' · ' + esc(where(c))}${finTxt(c.finish) ? ' · ' + finTxt(c.finish) : ''} · para ${esc(nick(c.user_id))}</span></p>
     <div class="row" style="justify-content:center">${safeImg(c.img_back) ? `<button class="btn" data-id="${esc(c.id)}" data-a="flip">Virar</button>` : ''}${uri ? `<a class="btn" href="${esc(uri)}" target="_blank" rel="noopener">Ver no Scryfall</a>` : ''}<button class="btn pri" data-a="close" autofocus>Fechar</button></div></div>`, 'wide');
   m.dataset.zoom = c.id;
 }
@@ -273,7 +275,7 @@ function shareModal() {
     let t = `*${CFG.evento || 'Caça às cartas'}*: cartas que ainda procuramos\n${url}\n`;
     for (const id of Object.keys(g).sort((a, b) => nick(a).localeCompare(nick(b)))) {
       t += `\n*${nick(id)}*\n`;
-      for (const c of g[id].sort(byName)) t += `• ${c.qty}x ${title(c)} (${String(c.set_code).toUpperCase()} #${c.number})${finTxt(c.finish) ? ' ' + finTxt(c.finish) : ''}${c.note ? ' · ' + c.note : ''}\n`;
+      for (const c of g[id].sort(byName)) t += `• ${c.qty}x ${title(c)} (${where(c)})${finTxt(c.finish) ? ' ' + finTxt(c.finish) : ''}${c.note ? ' · ' + c.note : ''}\n`;
     }
     if (!cards.length) t += '\nNenhuma carta pendente.';
     m.querySelector('#out').value = t;
@@ -284,9 +286,9 @@ function shareModal() {
   draw();
 }
 
-/* ---------- adicionar carta: nome → impressão → detalhes ---------- */
-async function sf(path) {
-  const r = await fetch(path.startsWith('http') ? path : SF + path, { headers: { Accept: 'application/json' } });
+/* ---------- adicionar cartas: uma por vez ou lista colada ---------- */
+async function sf(path, opts = {}) {
+  const r = await fetch(path.startsWith('http') ? path : SF + path, { ...opts, headers: { Accept: 'application/json', ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('scryfall ' + r.status);
   return r.json();
@@ -304,15 +306,25 @@ const pinfo = c => {
     lang: c.lang || 'en', rarity: c.rarity || '', img: iu.normal || '', img_back: (!c.image_uris && f1?.image_uris?.normal) || '', uri: (c.scryfall_uri || '').split('?')[0],
     finishes: c.finishes?.length ? c.finishes : ['nonfoil'], year: (c.released_at || '').slice(0, 4), variant: v.join(' · ') };
 };
+// para "qualquer impressão": ilustra com a impressão mais recente sem arte especial
+const plainPrint = ps => ps.find(p => !p.variant) || ps[0];
+const payload = (p, extra) => { const { finishes, year, variant, ...card } = p; return { ...card, ...extra }; };
+const anyFinishes = ['nonfoil', 'foil'];
 
-function addModal() {
-  const ad = { name: null, prints: [], multi: false, pick: null, finish: 'nonfoil', seq: 0 };
-  const m = modal(`<h2>Adicionar carta</h2>
-    <form id="acf" autocomplete="off"><label for="acq">Nome da carta, em inglês</label><input id="acq" type="search" placeholder="Ex.: Lightning Bolt" autofocus spellcheck="false" autocapitalize="none">
-    <p class="mute" style="margin:6px 0 0">Também dá para colar o link da carta no Scryfall, ou digitar coleção e número (ex.: <b>m10 146</b>).</p></form>
-    <ul class="ac" id="acl" hidden></ul><div id="acp"></div><div id="acc"></div>
-    <div class="foot"><button class="btn" data-a="close">Fechar</button></div>`, 'wide');
-  const q = m.querySelector('#acq'), list = m.querySelector('#acl'), pr = m.querySelector('#acp'), ch = m.querySelector('#acc');
+function addModal(tab = 'one') {
+  const m = modal(`<h2>Adicionar cartas</h2>
+    <div class="switch tabs" role="tablist"><button type="button" role="tab" data-t="one" class="${tab === 'one' ? 'on' : ''}">Uma carta</button><button type="button" role="tab" data-t="list" class="${tab === 'list' ? 'on' : ''}">Colar lista</button></div>
+    <div id="addBody"></div><div class="foot"><button class="btn" data-a="close">Fechar</button></div>`, 'wide');
+  m.querySelectorAll('[data-t]').forEach(b => b.onclick = () => addModal(b.dataset.t));
+  (tab === 'list' ? listTab : oneTab)(m.querySelector('#addBody'), m);
+}
+
+function oneTab(body, m) {
+  const ad = { name: null, prints: [], multi: false, pick: null, any: false, finish: 'nonfoil', seq: 0 };
+  body.innerHTML = `<form id="acf" autocomplete="off"><label for="acq">Nome da carta, em inglês</label><input id="acq" type="search" placeholder="Ex.: Lightning Bolt" autofocus spellcheck="false" autocapitalize="none">
+    <p class="mute" style="margin:6px 0 0">Também dá para colar o link da carta no Scryfall, ou digitar coleção e número (ex.: <b>m10 146</b>). Para nomes em português, aperte Enter.</p></form>
+    <ul class="ac" id="acl" hidden></ul><div id="acp"></div><div id="acc"></div>`;
+  const q = body.querySelector('#acq'), list = body.querySelector('#acl'), pr = body.querySelector('#acp'), ch = body.querySelector('#acc');
   let deb;
   const showList = names => {
     list.hidden = !names.length;
@@ -326,7 +338,7 @@ function addModal() {
       try { const r = await sf('/cards/autocomplete?q=' + encodeURIComponent(v)); if (my === ad.seq) showList((r?.data || []).slice(0, 12)); } catch {}
     }, 220);
   };
-  m.querySelector('#acf').onsubmit = async e => {
+  body.querySelector('#acf').onsubmit = async e => {
     e.preventDefault(); const v = q.value.trim(); if (!v) return;
     ad.seq++;
     const link = v.match(/scryfall\.com\/card\/([a-z0-9]+)\/([^/?#\s]+)(?:\/([a-z]{2,3})(?=[/?#]|$))?/i);
@@ -338,15 +350,15 @@ function addModal() {
         if (c) { if (lang && lang !== 'en') ad.multi = true; await choose(c.name, pinfo(c)); return; }
         if (link) return toast('Não achei esse link no Scryfall.');
       }
-      const c = await sf('/cards/named?fuzzy=' + encodeURIComponent(v));
+      const c = await findByName(v);
       if (c) return choose(c.name);
-      toast('Não achei essa carta. Confira o nome em inglês.');
+      toast('Não achei essa carta. Confira o nome.');
     } catch { toast('O Scryfall não respondeu. Tente de novo.'); }
   };
   async function choose(name, preset) {
-    ad.name = name; ad.pick = null; showList([]); q.value = name; ch.innerHTML = '';
+    ad.name = name; ad.pick = null; ad.any = false; showList([]); q.value = name; ch.innerHTML = '';
     await loadPrints();
-    if (preset) pick(preset);
+    if (preset) pick(preset, false);
   }
   async function loadPrints() {
     const my = ++ad.seq, front = ad.name.split(' // ')[0];
@@ -362,24 +374,28 @@ function addModal() {
   function drawPrints(filter) {
     const f = norm(filter);
     const ps = ad.prints.filter(p => !f || norm(`${p.set_name} ${p.set_code} ${p.number} ${p.year} ${p.variant}`).includes(f));
-    const keepFocus = document.activeElement?.id === 'pf';
+    const keepFocus = document.activeElement?.id === 'pf', plain = plainPrint(ad.prints);
     pr.innerHTML = `<h3 style="font-size:20px;margin-top:18px">Qual impressão? <span class="mute" style="font:500 14px Inter,sans-serif">${ad.prints.length} ${ad.prints.length === 1 ? 'opção' : 'opções'}</span></h3>
       <div class="row" style="margin-top:8px"><input id="pf" type="search" placeholder="Filtrar por coleção, ano ou número" value="${esc(filter)}" style="flex:1 1 220px">
       <label class="chk"><input type="checkbox" id="pm" ${ad.multi ? 'checked' : ''}> Outros idiomas</label></div>
-      <div class="prints">${ps.map((p, i) => `<button type="button" class="pick ${ad.pick?.scryfall_id === p.scryfall_id ? 'on' : ''}" data-i="${ad.prints.indexOf(p)}"><img src="${esc(size(safeImg(p.img), 'small'))}" alt="${esc(p.set_name)}" loading="lazy"><span><b>${esc(p.set_name)}</b>${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? '<br>' + esc(p.variant) : ''}</span></button>`).join('') || '<p class="mute">Nenhuma impressão com esse filtro.</p>'}</div>`;
+      <div class="prints">${plain ? `<button type="button" class="pick anyp ${ad.any ? 'on' : ''}" data-any><img src="${esc(size(safeImg(plain.img), 'small'))}" alt="" loading="lazy"><span><b>Qualquer impressão</b>Serve qualquer edição; a imagem só ilustra</span></button>` : ''}
+      ${ps.map(p => `<button type="button" class="pick ${!ad.any && ad.pick?.scryfall_id === p.scryfall_id ? 'on' : ''}" data-i="${ad.prints.indexOf(p)}"><img src="${esc(size(safeImg(p.img), 'small'))}" alt="${esc(p.set_name)}" loading="lazy"><span><b>${esc(p.set_name)}</b>${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? '<br>' + esc(p.variant) : ''}</span></button>`).join('') || '<p class="mute">Nenhuma impressão com esse filtro.</p>'}</div>`;
     const pf = pr.querySelector('#pf'); pf.oninput = () => drawPrints(pf.value);
     if (keepFocus) { pf.focus(); pf.setSelectionRange(pf.value.length, pf.value.length); }
     pr.querySelector('#pm').onchange = e => { ad.multi = e.target.checked; loadPrints(); };
-    pr.querySelectorAll('.pick').forEach(b => b.onclick = () => pick(ad.prints[+b.dataset.i]));
+    pr.querySelectorAll('.pick[data-i]').forEach(b => b.onclick = () => pick(ad.prints[+b.dataset.i], false));
+    const ap = pr.querySelector('[data-any]'); if (ap) ap.onclick = () => pick(plain, true);
   }
-  function pick(p) {
+  function pick(p, any) {
     if (!p) return;
     if (!ad.prints.some(x => x.scryfall_id === p.scryfall_id)) ad.prints.unshift(p);
-    ad.pick = p; ad.finish = p.finishes.includes('nonfoil') ? 'nonfoil' : p.finishes[0];
-    pr.querySelectorAll('.pick').forEach(b => b.classList.toggle('on', ad.prints[+b.dataset.i]?.scryfall_id === p.scryfall_id));
+    ad.pick = p; ad.any = any;
+    const fins = any ? anyFinishes : p.finishes;
+    ad.finish = fins.includes('nonfoil') ? 'nonfoil' : fins[0];
+    pr.querySelectorAll('.pick').forEach(b => b.classList.toggle('on', b.hasAttribute('data-any') ? any : !any && ad.prints[+b.dataset.i]?.scryfall_id === p.scryfall_id));
     ch.innerHTML = `<form id="acs" style="margin-top:20px;border-top:1px solid var(--line);padding-top:18px"><div class="chosen"><img src="${esc(safeImg(p.img))}" alt="${esc(p.name)}"><div>
-      <p style="margin:0"><b>${esc(p.printed_name || p.name)}</b><br><span class="mute">${esc(p.set_name)} · ${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? ' · ' + esc(p.variant) : ''}</span></p>
-      <label>Acabamento</label><div class="seg">${p.finishes.map(f => `<button type="button" data-f="${esc(f)}" class="${ad.finish === f ? 'on' : ''}">${f === 'nonfoil' ? 'Normal' : esc(finTxt(f) || f)}</button>`).join('')}</div>
+      <p style="margin:0"><b>${esc(any ? p.name : p.printed_name || p.name)}</b><br><span class="mute">${any ? 'Qualquer edição serve' : `${esc(p.set_name)} · ${esc(p.set_code.toUpperCase())} #${esc(p.number)} · ${esc(p.year)}${p.variant ? ' · ' + esc(p.variant) : ''}`}</span></p>
+      <label>Acabamento</label><div class="seg">${fins.map(f => `<button type="button" data-f="${esc(f)}" class="${ad.finish === f ? 'on' : ''}">${f === 'nonfoil' ? 'Normal' : esc(finTxt(f) || f)}</button>`).join('')}</div>
       <label for="aq">Quantidade</label><input id="aq" type="number" min="1" max="99" value="1" inputmode="numeric">
       <label for="ao">Observação (opcional)</label><input id="ao" maxlength="200" placeholder="Idioma, estado, preço máximo…">
       <div class="row" style="margin-top:16px"><button class="btn pri">Adicionar à minha lista</button></div></div></div></form>`;
@@ -387,15 +403,137 @@ function addModal() {
     ch.querySelector('#acs').onsubmit = async e => {
       e.preventDefault(); const btn = e.target.querySelector('.pri'); btn.disabled = true;
       const qty = Math.max(1, Math.min(99, parseInt(ch.querySelector('#aq').value, 10) || 1));
-      const { finishes, year, variant, ...card } = p;
       try {
-        await rpc('mtg_add_card', { p_token: st.token, p: { ...card, finish: ad.finish, qty, note: ch.querySelector('#ao').value } });
+        await rpc('mtg_add_cards', { p_token: st.token, p: [payload(p, { finish: ad.finish, qty, note: ch.querySelector('#ao').value, any_print: any })] });
         toast(`${p.name} entrou na sua lista. Pode adicionar outra.`); load();
         // só limpa se a pessoa ainda não começou a escolher outra carta enquanto salvava
         if (ad.pick === p && m.isConnected) { ad.seq++; ad.name = null; ad.pick = null; ad.prints = []; pr.innerHTML = ''; ch.innerHTML = ''; q.value = ''; q.focus(); }
       } catch (x) { toast(errMsg(x)); btn.disabled = false; }
     };
     ch.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
+  }
+}
+
+// Nome em inglês, português ou outro idioma → carta do Scryfall (qualquer impressão)
+async function findByName(name, set) {
+  const s = await sf('/cards/search?' + new URLSearchParams({ q: `!"${name.replace(/"/g, '')}" lang:any${set ? ' s:' + set : ''}`, include_multilingual: 'true', unique: 'prints' }));
+  if (s?.data?.length) return s.data[0];
+  await sleep(100);
+  return sf('/cards/named?' + new URLSearchParams({ fuzzy: name, ...(set ? { set } : {}) }));
+}
+
+/* Lista colada: formato LigaMagic ("4 Nome", "1 Nome [SIGLA]") e também Arena/Moxfield ("4 Nome (SET) 123 *F*") */
+function parseList(txt) {
+  const out = [];
+  for (const raw of txt.split(/\r?\n/)) {
+    let s = raw.trim();
+    if (!s || /^(\/\/|#)/.test(s)) continue;
+    if (/^(deck|main\s*deck|maindeck|sideboard|side|commander|comandante|maybeboard|talvez|companion|companheiro|reserva|deck principal|about|name .*)\s*:?$/i.test(s)) continue;
+    s = s.replace(/^SB:\s*/i, '');
+    let finish = 'nonfoil';
+    if (/\*E\*|\betched\b/i.test(s)) finish = 'etched'; else if (/\*F\*|\bfoil\b/i.test(s)) finish = 'foil';
+    s = s.replace(/\*[FE]\*|\(\s*foil\s*\)|\[\s*foil\s*\]|\bfoil\b|\betched\b/ig, ' ').replace(/\s+/g, ' ').trim();
+    let qty = 1; const mq = s.match(/^(\d{1,3})\s*x?\s+(.+)$/i); if (mq) { qty = +mq[1]; s = mq[2]; }
+    let set = '', num = '';
+    const mb = s.match(/^(.*?)\s*\[([A-Za-z0-9]{2,6})\]\s*(\d[\w★†-]*)?$/);
+    const mp = s.match(/^(.*?)\s*\(([A-Za-z0-9]{2,6})\)\s*(\d[\w★†-]*)?$/);
+    if (mb) { s = mb[1]; set = mb[2]; num = mb[3] || ''; }
+    else if (mp && (/^[A-Z0-9]+$/.test(mp[2]) || mp[3])) { s = mp[1]; set = mp[2]; num = mp[3] || ''; }
+    let alt = '';
+    if (!s.includes(' // ')) { const ma = s.match(/^(.*?)\s*\(([^)]{3,})\)$/) || s.match(/^(.*?)\s+\/\s+(.+)$/); if (ma) { s = ma[1]; alt = ma[2]; } }
+    s = s.trim(); if (!s) continue;
+    out.push({ raw: raw.trim(), qty: Math.min(99, Math.max(1, qty)), name: s, alt: alt.trim(), set: set.toLowerCase(), num, finish });
+  }
+  return out;
+}
+const sameName = (c, n) => [c.name, ...(c.card_faces || []).map(f => f.name)].some(x => norm(x) === norm(n));
+
+async function resolveList(items, useSet, progress) {
+  // 1) busca em lote pelo nome em inglês (até 75 por consulta)
+  for (let i = 0; i < items.length; i += 75) {
+    const chunk = items.slice(i, i + 75);
+    const ids = chunk.map(it => useSet && it.set && it.num ? { set: it.set, collector_number: it.num } : useSet && it.set ? { name: it.name, set: it.set } : { name: it.name });
+    const r = await sf('/cards/collection', { method: 'POST', body: JSON.stringify({ identifiers: ids }) });
+    for (const c of r?.data || []) {
+      const it = chunk.find(it => !it.card && (useSet && it.set && it.num ? c.set === it.set && c.collector_number === it.num : sameName(c, it.name) && (!useSet || !it.set || c.set === it.set)));
+      if (it) it.card = c;
+    }
+    progress(Math.min(items.length, i + 75), items.length);
+    await sleep(120);
+  }
+  // 2) o que sobrou: nome em português (ou outro idioma), nome alternativo, erro de digitação
+  const rest = items.filter(it => !it.card);
+  let done = items.length - rest.length;
+  for (const it of rest) {
+    for (const cand of [it.name, it.alt].filter(Boolean)) {
+      try {
+        const c = await findByName(cand);
+        if (c) {
+          // troca pela impressão em inglês: da edição pedida, ou a padrão do Scryfall
+          let e = useSet && it.set ? await sf('/cards/named?' + new URLSearchParams({ exact: c.name, set: it.set })) : null;
+          if (useSet && it.set && !e) it.setMiss = true;
+          if (!e) e = c.lang === 'en' ? c : await sf('/cards/named?' + new URLSearchParams({ exact: c.name }));
+          it.card = e || c; break;
+        }
+      } catch {}
+      await sleep(110);
+    }
+    progress(++done, items.length);
+  }
+  for (const it of items) it.any = !(useSet && it.set && it.card && !it.setMiss && it.card.set === it.set);
+  return items;
+}
+
+function listTab(body) {
+  body.innerHTML = `<p class="mute" style="margin-top:4px">Cole a lista como ela vem do LigaMagic (ou Moxfield, Arena): uma carta por linha, com a quantidade na frente. Nomes em português ou inglês.</p>
+    <textarea id="lt" class="out" style="min-height:180px" placeholder="4 Contramágica&#10;2 Lightning Bolt [M10]&#10;1 Sol Ring (C21) 263&#10;1 Espadas em Arados *F*" aria-label="Lista de cartas" autofocus></textarea>
+    <label class="chk"><input type="checkbox" id="lset" checked> Respeitar a edição quando a linha tiver a sigla</label>
+    <p class="mute" style="margin:0">As linhas sem sigla entram como <b>qualquer impressão</b>.</p>
+    <div class="row" style="margin-top:12px"><button type="button" class="btn pri" id="lgo">Conferir a lista</button></div><div id="lres"></div>`;
+  const res = body.querySelector('#lres'), go = body.querySelector('#lgo');
+  let items = [];
+  go.onclick = async () => {
+    items = parseList(body.querySelector('#lt').value);
+    if (!items.length) return toast('Cole pelo menos uma carta.');
+    if (items.length > 200) return toast(ERR.lista_grande);
+    go.disabled = true;
+    res.innerHTML = `<p class="mute" id="lprog">Procurando as cartas…</p>`;
+    try { await resolveList(items, body.querySelector('#lset').checked, (n, t) => { const p = res.querySelector('#lprog'); if (p) p.textContent = `Procurando as cartas… ${n} de ${t}`; }); }
+    catch { go.disabled = false; res.innerHTML = '<p class="note">O Scryfall não respondeu. Tente de novo em instantes.</p>'; return; }
+    go.disabled = false; draw();
+  };
+  function merged() {
+    const g = new Map();
+    for (const it of items) {
+      if (!it.card) continue;
+      const k = (it.any ? 'any:' + (it.card.oracle_id || it.card.name) : it.card.id) + '|' + it.finish;
+      const prev = g.get(k);
+      if (prev) prev.qty = Math.min(99, prev.qty + it.qty); else g.set(k, { ...it });
+    }
+    return [...g.values()];
+  }
+  function draw() {
+    const ok = items.filter(it => it.card), bad = items.filter(it => !it.card), list = merged();
+    res.innerHTML = `<h3 style="font-size:20px;margin-top:18px">${ok.length} ${ok.length === 1 ? 'linha encontrada' : 'linhas encontradas'}${bad.length ? ` · <span style="color:var(--red2)">${bad.length} sem resultado</span>` : ''}</h3>
+      <p class="mute" style="margin:4px 0 0">Toque em "qualquer edição" ou na edição para alternar. Linhas repetidas viram uma só, somando as quantidades.</p>
+      <div class="ilist">${items.map((it, i) => it.card ? row(it, i) : `<div class="irow bad"><span class="ph"></span><div><div class="nm">${esc(it.raw)}</div><div class="sub">Não encontrei essa carta. Confira o nome.</div></div><span></span><button type="button" class="x" data-del="${i}" aria-label="Tirar da lista">×</button></div>`).join('')}</div>
+      <div class="row" style="margin-top:14px"><button type="button" class="btn pri" id="limp" ${list.length ? '' : 'disabled'}>Adicionar ${list.length} ${list.length === 1 ? 'carta' : 'cartas'} à minha lista</button></div>`;
+    res.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { items.splice(+b.dataset.del, 1); draw(); });
+    res.querySelectorAll('[data-tog]').forEach(b => b.onclick = () => { const it = items[+b.dataset.tog]; it.any = !it.any; draw(); });
+    const imp = res.querySelector('#limp');
+    imp.onclick = async () => {
+      imp.disabled = true;
+      const rows = merged().map(it => payload(pinfo(it.card), { finish: it.finish, qty: it.qty, any_print: it.any }));
+      try { await rpc('mtg_add_cards', { p_token: st.token, p: rows }); close(); toast(`${rows.length} ${rows.length === 1 ? 'carta adicionada' : 'cartas adicionadas'} à sua lista`); load(); }
+      catch (x) { toast(errMsg(x)); imp.disabled = false; }
+    };
+  }
+  function row(it, i) {
+    const p = pinfo(it.card);
+    const ed = it.any ? 'Qualquer edição' : `${p.set_name} · ${p.set_code.toUpperCase()} #${p.number}`;
+    return `<div class="irow"><img src="${esc(size(safeImg(p.img), 'small'))}" alt="" loading="lazy"><div><div class="nm">${esc(p.name)}${finTxt(it.finish) ? `<span class="pill f">${finTxt(it.finish)}</span>` : ''}</div>
+      <div class="sub"><button type="button" class="tog ${it.any ? 'any' : ''}" data-tog="${i}">${esc(ed)}</button>${it.setMiss ? ' · edição da lista não encontrada' : ''}${norm(it.name) !== norm(p.name) ? ` · da linha "${esc(it.name)}"` : ''}</div></div>
+      <span class="q">${it.qty}×</span><button type="button" class="x" data-del="${i}" aria-label="Tirar da lista">×</button></div>`;
   }
 }
 
