@@ -6,7 +6,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const CFG = window.LISTA_CONFIG || {};
 const SF = 'https://api.scryfall.com';
 const TOKEN_KEY = 'lista-cartas-token';
-const st = { cards: [], users: {}, me: null, token: null, tab: 'procurando', mine: false, q: '', group: 'pessoa', mode: 'loading', flip: {}, modal: null, after: null };
+const st = { cards: [], users: {}, me: null, token: null, tab: 'procurando', mine: false, q: '', group: 'pessoa', view: 'cartas', closed: new Set(), mode: 'loading', flip: {}, modal: null, after: null };
+const PREFS_KEY = 'lista-cartas-prefs';
+try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); if (p.view === 'lista') st.view = 'lista'; if (Array.isArray(p.closed)) st.closed = new Set(p.closed.map(String)); } catch {}
+const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify({ view: st.view, closed: [...st.closed] })); } catch {} };
 
 /* ---------- banco (Supabase) ---------- */
 let sb = null;
@@ -96,6 +99,7 @@ function renderBar() {
   const tabs = [['procurando', 'Procurando'], ['achada', 'Achadas'], ['ok', 'Resolvidas'], ['todas', 'Todas']];
   $('#bar').innerHTML = `<div class="in"><div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" aria-selected="${st.tab === k}" class="${st.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>
     <input class="q" id="q" type="search" placeholder="Buscar carta, coleção ou pessoa" aria-label="Buscar" value="${esc(st.q)}">
+    <div class="tabs view" role="group" aria-label="Visualização">${[['cartas', 'Cartas'], ['lista', 'Lista']].map(([k, l]) => `<button type="button" data-view="${k}" aria-pressed="${st.view === k}" class="${st.view === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <select id="group" aria-label="Organizar a lista">${[['pessoa', 'Por pessoa'], ['nome', 'Por nome da carta'], ['recentes', 'Mais recentes']].map(([k, l]) => `<option value="${k}" ${st.group === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
     ${st.me ? `<label class="chk"><input type="checkbox" id="mine" ${st.mine ? 'checked' : ''}> Só as minhas</label>` : ''}
     <span class="spacer"></span><button class="btn sm" data-a="share">Texto para o WhatsApp</button></div>`;
@@ -119,17 +123,19 @@ function renderMain() {
     const g = {};
     for (const c of list) (g[c.user_id] ||= []).push(c);
     const ids = Object.keys(g).sort((a, b) => (st.me && a === st.me.id ? -1 : st.me && b === st.me.id ? 1 : nick(a).localeCompare(nick(b))));
-    return main(ids.map(id => `<section class="group"><h2>${st.me && id === st.me.id ? 'Minhas cartas' : esc(nick(id))} <small>${g[id].length} ${g[id].length === 1 ? 'carta' : 'cartas'}${st.users[id] ? ' · @' + esc(st.users[id].username) : ''}</small></h2>
-      <div class="sheet">${g[id].sort(byName).map(slot).join('')}</div></section>`).join(''));
+    const allClosed = ids.every(id => st.closed.has(id));
+    const tools = ids.length > 1 ? `<div class="gtools"><button class="btn sm ghost" data-a="${allClosed ? 'openAll' : 'closeAll'}">${allClosed ? 'Abrir todas as listas' : 'Fechar todas as listas'}</button></div>` : '';
+    return main(tools + ids.map(id => {
+      const open = !st.closed.has(id), n = g[id].reduce((t, c) => t + c.qty, 0);
+      return `<section class="group ${open ? '' : 'closed'}"><h2><button type="button" class="gtog" data-a="gtoggle" data-g="${esc(id)}" aria-expanded="${open}"><span class="chev" aria-hidden="true"></span>${st.me && id === st.me.id ? 'Minhas cartas' : esc(nick(id))} <small>${g[id].length} ${g[id].length === 1 ? 'linha' : 'linhas'} · ${n} ${n === 1 ? 'carta' : 'cartas'}${st.users[id] ? ' · @' + esc(st.users[id].username) : ''}</small></button></h2>
+      ${open ? block(g[id].sort(byName)) : ''}</section>`;
+    }).join(''));
   }
   const sorted = st.group === 'nome' ? [...list].sort(byName) : list;
-  main(`<div class="sheet">${sorted.map(slot).join('')}</div>`);
+  main(block(sorted));
 }
-function slot(c) {
+function actions(c) {
   const mineC = !!st.me && c.user_id === st.me.id, adm = !!st.me?.is_admin, finder = !!st.me && c.found_by === st.me.id;
-  const back = st.flip[c.id] && safeImg(c.img_back);
-  const src = back || safeImg(c.img);
-  const fin = finTxt(c.finish);
   let acts = '';
   if (c.status === 'procurando') {
     if (!mineC) acts += `<button class="btn sm gold" data-a="found">Achei!</button>`;
@@ -139,6 +145,27 @@ function slot(c) {
     if (mineC || adm || finder) acts += `<button class="btn sm" data-a="undo">${finder && !mineC ? 'Desfazer' : 'Não era essa'}</button>`;
   } else if (mineC || adm) acts += `<button class="btn sm" data-a="undo">Reabrir</button>`;
   if (mineC || adm) acts += `<button class="btn sm ghost" data-a="edit">Editar</button>`;
+  return acts;
+}
+const statusTag = c => c.status === 'ok' ? '<span class="st ok">Resolvida</span>' : c.status === 'achada' ? '<span class="st achada">Achada</span>' : '<span class="st procurando">Procurando</span>';
+// linha da visualização em lista
+function lrow(c) {
+  const src = safeImg(c.img), fin = finTxt(c.finish), acts = actions(c);
+  return `<div class="lrow ${c.status}" data-id="${esc(c.id)}">
+    <button class="lthumb" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(size(src, 'small'))}" alt="" loading="lazy">` : ''}</button>
+    <span class="lqty">${c.qty}×</span>
+    <div class="linfo"><div class="lname">${esc(title(c))}${fin ? `<span class="pill f">${fin}</span>` : ''}</div>
+      <div class="lsub">${c.any_print ? '<b class="any">Qualquer edição</b>' : `${esc(where(c))} · ${esc(c.set_name || '')}`}${st.group !== 'pessoa' ? ` · para <b>${esc(nick(c.user_id))}</b>` : ''}${c.note ? ` · <i>${esc(c.note)}</i>` : ''}</div>
+      ${c.found_by && c.status !== 'procurando' ? `<div class="lsub found-t"><b>Achada por ${esc(nick(c.found_by))}</b>${c.found_note ? ': ' + esc(c.found_note) : ''}</div>` : ''}</div>
+    ${statusTag(c)}
+    <div class="lacts">${acts}</div></div>`;
+}
+const block = cards => st.view === 'lista' ? `<div class="rows">${cards.map(lrow).join('')}</div>` : `<div class="sheet">${cards.map(slot).join('')}</div>`;
+function slot(c) {
+  const back = st.flip[c.id] && safeImg(c.img_back);
+  const src = back || safeImg(c.img);
+  const fin = finTxt(c.finish);
+  const acts = actions(c);
   return `<article class="slot ${c.status}" data-id="${esc(c.id)}">
     <div class="pocket"><button class="art" data-a="zoom" aria-label="Ver ${esc(title(c))} maior">${src ? `<img src="${esc(src)}" alt="${esc(title(c))}, ${esc(c.set_name || c.set_code)}" loading="lazy">` : `<span class="alt">${esc(title(c))}</span>`}${fin ? '<span class="foil"></span>' : ''}${c.status === 'ok' ? '<span class="stamp">Resolvida</span>' : ''}</button>
       ${c.qty > 1 ? `<span class="qty">${c.qty}×</span>` : ''}${safeImg(c.img_back) ? `<button class="flip" data-a="flip" aria-label="Virar a carta" title="Virar">⟲</button>` : ''}</div>
@@ -152,13 +179,17 @@ function slot(c) {
 
 /* ---------- ações ---------- */
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-tab],[data-a]'); if (!t) return;
+  const t = e.target.closest('[data-tab],[data-view],[data-a]'); if (!t) return;
+  if (t.dataset.view) { st.view = t.dataset.view; savePrefs(); renderBar(); renderMain(); return; }
   if (t.dataset.tab) { st.tab = t.dataset.tab; renderBar(); renderMain(); return; }
   const id = t.closest('[data-id]')?.dataset.id, c = st.cards.find(x => x.id === id);
   const a = t.dataset.a;
   if (a.startsWith('ad-')) return;
   switch (a) {
     case 'close': return close();
+    case 'gtoggle': { const g = t.dataset.g; st.closed.has(g) ? st.closed.delete(g) : st.closed.add(g); savePrefs(); renderMain(); return document.querySelector(`[data-g="${CSS.escape(g)}"]`)?.focus(); }
+    case 'closeAll': { for (const c of visible()) st.closed.add(c.user_id); savePrefs(); return renderMain(); }
+    case 'openAll': { st.closed.clear(); savePrefs(); return renderMain(); }
     case 'reload': return load();
     case 'login': return authModal('in');
     case 'authSwap': return authModal(t.dataset.mode, st.after);
@@ -287,7 +318,11 @@ function shareModal() {
 }
 
 /* ---------- adicionar cartas: uma por vez ou lista colada ---------- */
+// Scryfall pede no máximo ~10 consultas por segundo: todas passam por esta fila
+let sfNext = 0;
 async function sf(path, opts = {}) {
+  const now = Date.now(), wait = sfNext - now; sfNext = Math.max(now, sfNext) + 100;
+  if (wait > 0) await sleep(wait);
   const r = await fetch(path.startsWith('http') ? path : SF + path, { ...opts, headers: { Accept: 'application/json', ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('scryfall ' + r.status);
@@ -365,7 +400,7 @@ function oneTab(body, m) {
     pr.innerHTML = `<p class="mute">Buscando as impressões de ${esc(ad.name)}…</p>`;
     let url = SF + '/cards/search?' + new URLSearchParams({ q: `!"${front}"`, unique: 'prints', order: 'released', dir: 'desc', include_extras: 'true', include_variations: 'true', include_multilingual: ad.multi ? 'true' : 'false' });
     const out = [];
-    try { for (let i = 0; i < 5 && url; i++) { const j = await sf(url); if (!j) break; out.push(...j.data); url = j.has_more ? j.next_page : null; if (url) await sleep(110); } }
+    try { for (let i = 0; i < 5 && url; i++) { const j = await sf(url); if (!j) break; out.push(...j.data); url = j.has_more ? j.next_page : null; } }
     catch { if (my === ad.seq) pr.innerHTML = `<p class="note">O Scryfall não respondeu. Tente de novo.</p>`; return; }
     if (my !== ad.seq) return;
     ad.prints = out.map(pinfo).filter(p => p.img);
@@ -416,9 +451,8 @@ function oneTab(body, m) {
 
 // Nome em inglês, português ou outro idioma → carta do Scryfall (qualquer impressão)
 async function findByName(name, set) {
-  const s = await sf('/cards/search?' + new URLSearchParams({ q: `!"${name.replace(/"/g, '')}" lang:any${set ? ' s:' + set : ''}`, include_multilingual: 'true', unique: 'prints' }));
-  if (s?.data?.length) return s.data[0];
-  await sleep(100);
+  const n = front(name).replace(/"/g, '');
+  try { const s = await sf('/cards/search?' + new URLSearchParams({ q: `!"${n}" lang:any${set ? ' s:' + set : ''}`, include_multilingual: 'true', unique: 'prints' })); if (s?.data?.length) return s.data[0]; } catch {}
   return sf('/cards/named?' + new URLSearchParams({ fuzzy: name, ...(set ? { set } : {}) }));
 }
 
@@ -446,41 +480,49 @@ function parseList(txt) {
   }
   return out;
 }
+const front = n => String(n || '').split(' // ')[0].trim();
 const sameName = (c, n) => [c.name, ...(c.card_faces || []).map(f => f.name)].some(x => norm(x) === norm(n));
 
+const facesPrinted = c => [c.printed_name, ...(c.card_faces || []).map(f => f.printed_name)].filter(Boolean);
+async function collect(ids) { // /cards/collection em blocos de 75
+  const out = [];
+  for (let i = 0; i < ids.length; i += 75) { const r = await sf('/cards/collection', { method: 'POST', body: JSON.stringify({ identifiers: ids.slice(i, i + 75) }) }); out.push(...(r?.data || [])); }
+  return out;
+}
 async function resolveList(items, useSet, progress) {
-  // 1) busca em lote pelo nome em inglês (até 75 por consulta)
-  for (let i = 0; i < items.length; i += 75) {
-    const chunk = items.slice(i, i + 75);
-    const ids = chunk.map(it => useSet && it.set && it.num ? { set: it.set, collector_number: it.num } : useSet && it.set ? { name: it.name, set: it.set } : { name: it.name });
-    const r = await sf('/cards/collection', { method: 'POST', body: JSON.stringify({ identifiers: ids }) });
-    for (const c of r?.data || []) {
-      const it = chunk.find(it => !it.card && (useSet && it.set && it.num ? c.set === it.set && c.collector_number === it.num : sameName(c, it.name) && (!useSet || !it.set || c.set === it.set)));
-      if (it) it.card = c;
-    }
-    progress(Math.min(items.length, i + 75), items.length);
-    await sleep(120);
+  const wantSet = it => useSet && it.set;
+  // 1) nomes em inglês, de uma vez
+  progress('Procurando os nomes em inglês…');
+  const found = await collect(items.map(it => wantSet(it) && it.num ? { set: it.set, collector_number: it.num } : wantSet(it) ? { name: front(it.name), set: it.set } : { name: front(it.name) }));
+  for (const c of found) for (const it of items) {
+    if (!it.card && (wantSet(it) && it.num ? c.set === it.set && c.collector_number === it.num : sameName(c, front(it.name)) && (!wantSet(it) || c.set === it.set))) it.card = c;
   }
-  // 2) o que sobrou: nome em português (ou outro idioma), nome alternativo, erro de digitação
-  const rest = items.filter(it => !it.card);
-  let done = items.length - rest.length;
-  for (const it of rest) {
-    for (const cand of [it.name, it.alt].filter(Boolean)) {
-      try {
-        const c = await findByName(cand);
-        if (c) {
-          // troca pela impressão em inglês: da edição pedida, ou a padrão do Scryfall
-          let e = useSet && it.set ? await sf('/cards/named?' + new URLSearchParams({ exact: c.name, set: it.set })) : null;
-          if (useSet && it.set && !e) it.setMiss = true;
-          if (!e) e = c.lang === 'en' ? c : await sf('/cards/named?' + new URLSearchParams({ exact: c.name }));
-          it.card = e || c; break;
-        }
-      } catch {}
-      await sleep(110);
-    }
-    progress(++done, items.length);
+  // 2) nomes em português: até 25 por consulta ("lang:pt (!"A" or !"B" …)")
+  let rest = items.filter(it => !it.card);
+  const cands = [...new Set(rest.flatMap(it => [it.name, it.alt]).filter(Boolean).map(n => front(n).replace(/"/g, '')))];
+  const en = new Map(); // nome impresso (sem acento) → nome em inglês
+  for (let i = 0; i < cands.length; i += 25) {
+    progress(`Procurando os nomes em português… ${Math.min(cands.length, i + 25)} de ${cands.length}`);
+    let url = SF + '/cards/search?' + new URLSearchParams({ q: 'lang:pt (' + cands.slice(i, i + 25).map(n => `!"${n}"`).join(' or ') + ')', include_multilingual: 'true', unique: 'cards' });
+    while (url) { const j = await sf(url); for (const c of j?.data || []) for (const pn of facesPrinted(c)) en.set(norm(pn), c.name); url = j?.has_more ? j.next_page : null; }
   }
-  for (const it of items) it.any = !(useSet && it.set && it.card && !it.setMiss && it.card.set === it.set);
+  for (const it of rest) { const hit = [it.name, it.alt].filter(Boolean).map(n => en.get(norm(front(n)))).find(Boolean); if (hit) it.en = hit; }
+  // 3) o que nem assim apareceu: busca aproximada, uma por linha (erros de digitação, outros idiomas)
+  const fuzzy = rest.filter(it => !it.en);
+  for (const [k, it] of fuzzy.entries()) {
+    progress(`Conferindo nomes parecidos… ${k + 1} de ${fuzzy.length}`);
+    for (const cand of [it.name, it.alt].filter(Boolean)) { try { const c = await findByName(cand); if (c) { it.en = c.name; break; } } catch {} }
+  }
+  // 4) imagem em inglês para quem foi achado pelo nome traduzido: da edição pedida, se houver
+  const tr = rest.filter(it => it.en);
+  if (tr.length) {
+    progress('Buscando as imagens…');
+    const withSet = tr.filter(wantSet), noSet = tr.filter(it => !wantSet(it));
+    for (const c of await collect(withSet.map(it => ({ name: front(it.en), set: it.set })))) { const it = withSet.find(it => !it.card && sameName(c, front(it.en)) && c.set === it.set); if (it) it.card = c; }
+    for (const it of withSet) if (!it.card) { it.setMiss = true; noSet.push(it); }
+    for (const c of await collect(noSet.map(it => ({ name: front(it.en) })))) { for (const it of noSet) if (!it.card && sameName(c, front(it.en))) it.card = c; }
+  }
+  for (const it of items) it.any = !(wantSet(it) && it.card && !it.setMiss && it.card.set === it.set);
   return items;
 }
 
@@ -498,7 +540,8 @@ function listTab(body) {
     if (items.length > 200) return toast(ERR.lista_grande);
     go.disabled = true;
     res.innerHTML = `<p class="mute" id="lprog">Procurando as cartas…</p>`;
-    try { await resolveList(items, body.querySelector('#lset').checked, (n, t) => { const p = res.querySelector('#lprog'); if (p) p.textContent = `Procurando as cartas… ${n} de ${t}`; }); }
+    const t0 = Date.now();
+    try { await resolveList(items, body.querySelector('#lset').checked, msg => { const p = res.querySelector('#lprog'); if (p) p.textContent = msg; }); st.lastImportMs = Date.now() - t0; }
     catch { go.disabled = false; res.innerHTML = '<p class="note">O Scryfall não respondeu. Tente de novo em instantes.</p>'; return; }
     go.disabled = false; draw();
   };
