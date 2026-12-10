@@ -88,9 +88,9 @@ function renderTop() {
   const who = st.me
     ? `<span class="me">Olá, <b>${esc(st.me.nick)}</b>${st.me.is_admin ? ' · organizador' : ''}</span><button class="btn sm ghost" data-a="account">Conta</button><button class="btn sm ghost" data-a="logout">Sair</button>`
     : `<button class="btn ghost" data-a="login">Entrar ou cadastrar</button>`;
-  $('#top').innerHTML = `<div class="in"><div class="head"><div><h1>${esc(CFG.evento || 'Caça às cartas')}</h1><p class="sub">${esc(CFG.subtitulo || '')}</p></div>
+  $('#top').innerHTML = `<div class="in"><div class="head"><div><span class="label">${esc(CFG.etiqueta || 'Lista colaborativa')}</span><h1>${esc(CFG.evento || 'Caça às cartas')}</h1><p class="sub">${esc(CFG.subtitulo || '')}</p></div>
     <div class="who">${who}<button class="btn pri" data-a="add">+ Adicionar carta</button></div></div>
-    <div class="score">${[['procurando', 'procurando'], ['achada', 'achadas'], ['ok', 'resolvidas']].map(([k, l]) => `<button class="${k}" data-tab="${k}"><b>${st.mode === 'ok' ? n(k) : '–'}</b><span>${l}</span></button>`).join('')}</div></div>`;
+    </div><div class="band-score"><div class="score">${[['procurando', 'procurando'], ['achada', 'achadas'], ['ok', 'resolvidas']].map(([k, l]) => `<button class="${k}" data-tab="${k}"><span>${l}</span><b>${st.mode === 'ok' ? n(k) : '–'}</b></button>`).join('')}</div></div>`;
 }
 function renderBar() {
   const tabs = [['procurando', 'Procurando'], ['achada', 'Achadas'], ['ok', 'Resolvidas'], ['todas', 'Todas']];
